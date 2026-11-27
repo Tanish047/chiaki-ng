@@ -37,6 +37,14 @@ gives the mouse back for it). F11 is chiaki-ng's own full screen key.
 While the mouse is captured, chiaki-ng's own shortcuts (Ctrl+O for the menu and so on) are
 off, because Ctrl is a controller button. Press F10 first.
 
+**Everything works at once, as on a controller.** Walk with W A S D, look with the mouse and
+fire with the mouse button at the same moment; add a jump or a reload on top. Every key and
+button that is down is in the controller state together, and each one is put into that
+state the moment it arrives, without waiting for the others or for a timer.
+
+If a shot does not fire while you walk and you are **playing on a laptop touchpad**, that is
+Windows, not the keys: see "Windows" under "Notes for each system".
+
 ### Driving: triggers pressed part of the way
 
 A mouse button is down or up, but L2 and R2 are levers. Two things stand in for that:
@@ -140,9 +148,23 @@ The test window follows the same path as a real stream as far as it can without 
 Click the window, then play: W A S D move, the mouse turns and aims, the left mouse button
 fires at the orange targets, and every other button and every swipe does something you can
 see (jump, weapon, map, pause and so on). On the right are the controller with the pressed
-buttons lit and the finger on its touchpad, the values the mock console received, the bytes
-of the last packets and whether everything arrived the same as it was sent. The practice
+buttons lit and the finger on its touchpad, the values the mock console received, whether
+everything arrived the same as it was sent, and the bytes of the last packets. The practice
 range looks at the controller once per frame, like a game.
+
+Two blocks on the right are for judging play:
+
+- **Held now, all at once**: every key and mouse button that is down at this moment, and
+  the controller state they make together. Hold W, move the mouse and press the left
+  button: all three must be listed, and the mock console above must show the left stick,
+  the right stick and R2 together.
+- **Latency, key to mock console**: for every press, the time from the program being
+  handed the key or click to the mock console having it, with the average and the slowest
+  of the last 50. On a perfect test line this is chiaki-ng's own share and is well under a
+  thousandth of a second; with a worse line (L, K) the line's delay is in the number. It is
+  **not** the delay you will feel in a game. That also has the keyboard or mouse itself, the
+  network, the console, the game and, largest of all, the picture coming back, and none of
+  those can be measured without a console.
 
 The range has two views; **C** changes between them while the mouse is free.
 
@@ -172,8 +194,10 @@ sends for exactly that case can then be watched doing their job: the window show
 the mock console was behind at worst, and that it catches up.
 
 Every start writes `ps5_kbm_test_log.txt` next to the settings file: each key and click as
-the system reported it, each note, and each change the mock console saw, with times. It is
-the file to send along when something looks wrong.
+the system reported it, each note, and each change the mock console saw, with times. A
+"together" line lists everything in use at the mock console at one moment, and a "latency"
+line times each press. It is the file to send along when something looks wrong. It shows,
+for one thing, whether a click ever arrived while a key was down.
 
 What this does not cover is everything after the packets: the real network, its encryption
 and the real console and game.
@@ -212,9 +236,12 @@ the Command key `"left meta"` in the settings file.
 - Caps Lock reports one event per switch of its light, so as a binding it acts as a short
   press each time.
 - If both Shift keys are down, macOS reports only the first press and the last release.
-- None of the macOS-only code has run on a Mac yet. It compiles against stand-in headers
-  here, and the rule that picks the mouse source is tested, but the first run on a real Mac
-  is the test of the rest.
+- The macOS-only code is built on a Mac with Apple's tools, and the automatic checks pass
+  there. Nobody has pressed a key or moved a mouse on a Mac with it yet: reading the mouse
+  and keeping the system's shortcuts away are still to be tried by hand.
+- A trackpad together with keys has not been tried on a Mac. macOS has no setting like the
+  Windows one described below; if a tap does not register while a key is held, press the
+  trackpad to click instead of tapping, or use a mouse.
 
 **Windows.** No driver is installed. While the mouse is captured, the Sticky Keys, Filter
 Keys and Toggle Keys shortcuts are switched off (tapping Shift five times would otherwise
@@ -227,6 +254,18 @@ interrupt the game) and put back afterwards.
   other program keeps its Windows key, and F10 gives it back at once.
 - Alt+Tab still changes to another program and releases the mouse, and so does Ctrl+Esc
   (L3 with Options on the default keys). Ctrl+Alt+Del and Win+L belong to Windows alone.
+- **A laptop touchpad and keys together.** Windows ignores a touchpad's taps, and movement
+  that starts, for a moment after every key press, so that a palm does not move the pointer
+  while typing. With a key held down that moment never ends: no shot fires while you walk.
+  It is the "Touchpad sensitivity" setting (Settings, Bluetooth & devices, Touchpad, Taps);
+  "Most sensitive" switches the protection off. chiaki-ng does that by itself while the
+  mouse is captured and puts your own level back when it is released
+  (`touchpad_with_keys`, on by default), when these hold: Windows 11 version 24H2 or later,
+  a Precision Touchpad, and no mouse attached. With a mouse attached nothing is changed,
+  because the mouse is what is played with and the protection is wanted. Should chiaki-ng
+  end without warning while playing, your level goes back the next time it starts. On
+  older Windows, set "Most sensitive" yourself for play, or use a mouse. The tester's
+  bottom strip says what was found and done.
 
 **Both.** Keys are named by the letter they type. With a keyboard language that is not Latin
 switched on (Gujarati, Hindi, Russian ...), they are named by their position on a US keyboard

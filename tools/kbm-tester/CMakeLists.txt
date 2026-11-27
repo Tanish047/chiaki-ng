@@ -56,5 +56,6 @@ if(APPLE)
 		MACOSX_BUNDLE_BUNDLE_NAME "chiaki-ng keyboard and mouse tester"
 		MACOSX_BUNDLE_GUI_IDENTIFIER "io.github.chiaki-ng.kbm-tester")
 elseif(WIN32)
-	target_link_libraries(chiaki-kbm-tester PRIVATE ws2_32)
+	# advapi32: the registry, where the touchpad level to put back is kept while it is changed
+	target_link_libraries(chiaki-kbm-tester PRIVATE ws2_32 advapi32 user32)
 endif()

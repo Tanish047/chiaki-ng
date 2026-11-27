@@ -446,6 +446,8 @@ void KbmSettingsDialog::BuildUi()
 	block_system_keys->setObjectName(QStringLiteral("block_system_keys"));
 	console_typing = new QCheckBox(tr("Type into the console's on-screen keyboard (ask the console to report it; not tried with a console yet)"));
 	console_typing->setObjectName(QStringLiteral("console_typing"));
+	touchpad_with_keys = new QCheckBox(tr("Laptop touchpad on Windows: let its taps through while keys are held (changes Windows' touchpad sensitivity while playing, and puts it back)"));
+	touchpad_with_keys->setObjectName(QStringLiteral("touchpad_with_keys"));
 	min_press_ms = Spin("min_press_ms", 0, 500, 5, 0, tr(" ms"));
 	tick_hz = Spin("tick_hz", 30, 1000, 10, 0, tr(" times a second"));
 	general_form->addRow(enabled);
@@ -453,6 +455,7 @@ void KbmSettingsDialog::BuildUi()
 	general_form->addRow(show_messages);
 	general_form->addRow(block_system_keys);
 	general_form->addRow(console_typing);
+	general_form->addRow(touchpad_with_keys);
 	general_form->addRow(tr("Shortest key press sent (0 = as pressed)"), min_press_ms);
 	general_form->addRow(tr("Controller state refreshed"), tick_hz);
 	general_layout->addLayout(general_form);
@@ -599,6 +602,7 @@ void KbmSettingsDialog::ShowSet(int index)
 	show_messages->setChecked(general.show_messages);
 	block_system_keys->setChecked(general.block_system_keys);
 	console_typing->setChecked(general.console_typing);
+	touchpad_with_keys->setChecked(general.touchpad_with_keys);
 	Show(min_press_ms, general.min_press_ms);
 	Show(tick_hz, general.tick_hz);
 	RefreshKeys();
@@ -627,6 +631,7 @@ void KbmSettingsDialog::StoreSet()
 	general.show_messages = show_messages->isChecked();
 	general.block_system_keys = block_system_keys->isChecked();
 	general.console_typing = console_typing->isChecked();
+	general.touchpad_with_keys = touchpad_with_keys->isChecked();
 	general.min_press_ms = Take(min_press_ms);
 	general.tick_hz = qRound(Take(tick_hz));
 }
@@ -642,6 +647,7 @@ kbm::Settings KbmSettingsDialog::CurrentSettings()
 	s.show_messages = general.show_messages;
 	s.block_system_keys = general.block_system_keys;
 	s.console_typing = general.console_typing;
+	s.touchpad_with_keys = general.touchpad_with_keys;
 	s.min_press_ms = general.min_press_ms;
 	s.tick_hz = general.tick_hz;
 	s.hotkeys = general.hotkeys;

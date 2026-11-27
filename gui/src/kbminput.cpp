@@ -53,6 +53,9 @@ void kbm_mouse_set_raw(bool) {}
 bool kbm_mouse_is_raw(void) { return false; }
 bool kbm_system_keys_block(void *, KbmSystemKeyFn, void *) { return false; }
 void kbm_system_keys_unblock(void) {}
+void kbm_touchpad_keys_set(bool) {}
+int kbm_touchpad_keys_state(void) { return KBM_TOUCHPAD_NOT_KNOWN; }
+void kbm_touchpad_keys_recover(void) {}
 #endif
 
 // --------------------------------------------------------------------------
@@ -267,6 +270,13 @@ KbmInput::KbmInput(QObject *parent) : QObject(parent)
 	settings = kbm::DefaultSettings();
 	RebuildMapper();
 	clock.start();
+	// a touchpad level that a run which ended without warning left changed goes back now
+	static bool recovered = false;
+	if(!recovered)
+	{
+		recovered = true;
+		kbm_touchpad_keys_recover();
+	}
 	tick_timer = new QTimer(this);
 	tick_timer->setTimerType(Qt::PreciseTimer);
 	connect(tick_timer, &QTimer::timeout, this, &KbmInput::Tick);
@@ -541,6 +551,7 @@ QString KbmInput::HotkeyLabel(const QString &action) const
 bool KbmInput::HandleWindowEvent(QWindow *window, QEvent *event, bool ui_has_input)
 {
 	seen_window = window;
+	event_ns = clock.nsecsElapsed();
 	if(!settings.enabled)
 		return false;
 	if(ui_has_input)
@@ -553,17 +564,31 @@ bool KbmInput::HandleWindowEvent(QWindow *window, QEvent *event, bool ui_has_inp
 
 	switch(event->type())
 	{
+		// A key, a button or the wheel changes the controller state at once, not at the next
+		// tick of the timer (up to 4 ms later): StepNow works it out and sends it on.
 		case QEvent::KeyPress:
 		case QEvent::KeyRelease:
-			return HandleKey(window, static_cast<QKeyEvent *>(event));
+		{
+			const bool used = HandleKey(window, static_cast<QKeyEvent *>(event));
+			StepNow();
+			return used;
+		}
 		case QEvent::MouseButtonPress:
 		case QEvent::MouseButtonDblClick:
 		case QEvent::MouseButtonRelease:
-			return HandleMouseButton(window, static_cast<QMouseEvent *>(event));
+		{
+			const bool used = HandleMouseButton(window, static_cast<QMouseEvent *>(event));
+			StepNow();
+			return used;
+		}
 		case QEvent::MouseMove:
 			return HandleMouseMove(window, static_cast<QMouseEvent *>(event));
 		case QEvent::Wheel:
-			return HandleWheel(static_cast<QWheelEvent *>(event));
+		{
+			const bool used = HandleWheel(static_cast<QWheelEvent *>(event));
+			StepNow();
+			return used;
+		}
 		case QEvent::FocusOut:
 		case QEvent::WindowDeactivate:
 			if(captured)
@@ -851,6 +876,7 @@ void KbmInput::SystemKey(void *user, int right, int down)
 	KbmInput *self = static_cast<KbmInput *>(user);
 	if(!self || !self->captured || self->typing)
 		return;
+	self->event_ns = self->clock.nsecsElapsed();
 	const QString name = right ? QStringLiteral("right meta") : QStringLiteral("left meta");
 	if(down)
 	{
@@ -859,6 +885,15 @@ void KbmInput::SystemKey(void *user, int right, int down)
 	}
 	else
 		self->mapper->InputUp(name.toStdString());
+	self->StepNow();
+}
+
+QStringList KbmInput::HeldInputs() const
+{
+	QStringList names;
+	for(const std::string &name : mapper->Held())
+		names.append(QString::fromStdString(name));
+	return names;
 }
 
 void KbmInput::BlockSystemKeys(bool on)
@@ -1012,12 +1047,14 @@ void KbmInput::SetCapture(QWindow *window, bool on)
 		capture_window = window;
 		window->setCursor(Qt::BlankCursor);
 		kbm_mouse_set_raw(settings.mouse.raw);
+		kbm_touchpad_keys_set(settings.touchpad_with_keys);
 		native_mouse = kbm_mouse_capture_begin(reinterpret_cast<void *>(window->winId()), &KbmInput::NativeMouseDelta, this);
 		if(native_mouse)
 			g_native_owner = this;
 		else
 			QCursor::setPos(window->mapToGlobal(QPoint(window->width() / 2, window->height() / 2)));
-		last_tick_ns = last_refresh_ns = capture_start_ns = clock.nsecsElapsed();
+		touchpad_keys = native_mouse ? kbm_touchpad_keys_state() : int(KBM_TOUCHPAD_NOT_KNOWN);
+		last_tick_ns = last_full_ns = last_refresh_ns = capture_start_ns = clock.nsecsElapsed();
 		tick_timer->start(qMax(1, qRound(1000.0 / settings.tick_hz)));
 		BlockSystemKeys(true);
 		const QString key = HotkeyLabel(QStringLiteral("toggle_capture"));
@@ -1030,6 +1067,12 @@ void KbmInput::SetCapture(QWindow *window, bool on)
 			text += QStringLiteral("\n") + tr("The console asks for text. Type it: Enter sends, Esc cancels.");
 		if(!settings_problem.isEmpty())
 			text += QStringLiteral("\n") + settings_problem;
+		if(touchpad_keys == KBM_TOUCHPAD_HELD_BACK)
+		{
+			// otherwise a shot that does not fire while walking looks like a fault of the keys
+			text += QStringLiteral("\n") + tr("Touchpad: Windows ignores its taps for a moment after each key press. "
+				"For play, set Touchpad sensitivity to Most sensitive in Windows' settings, or use a mouse.");
+		}
 #if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
 		if(!native_mouse)
 		{
@@ -1044,6 +1087,7 @@ void KbmInput::SetCapture(QWindow *window, bool on)
 	{
 		tick_timer->stop();
 		EndNativeMouse();
+		touchpad_keys = KBM_TOUCHPAD_NOT_KNOWN;
 		BlockSystemKeys(false);
 		held_into_typing.clear(); // key releases are not seen from here on
 		capture_click_ns = -1;
@@ -1154,12 +1198,15 @@ void KbmInput::Notify(const QString &text)
 void KbmInput::Tick()
 {
 	const qint64 now_ns = clock.nsecsElapsed();
-	const double dt = static_cast<double>(now_ns - last_tick_ns) / 1e9;
 	// When the timer catches up after a stall it fires twice in a row. Mouse speed is
 	// distance / time, so a near-zero time would read as a huge speed: wait for the next tick.
-	if(dt < 0.001)
+	// The time that counts for that is the time since the mouse was last measured.
+	if(now_ns - last_full_ns < 1000000)
 		return;
-	last_tick_ns = now_ns;
+	// the time handed to the mapper is the time since its last step of any kind; it adds up
+	// the keys-only steps in between for the mouse itself
+	const double dt = qMax(0.0, static_cast<double>(now_ns - last_tick_ns) / 1e9);
+	last_tick_ns = last_full_ns = now_ns;
 	Step(dt);
 	if(native_mouse && now_ns - last_refresh_ns > 250000000)
 	{
@@ -1168,9 +1215,23 @@ void KbmInput::Tick()
 	}
 }
 
-void KbmInput::Step(double dt_s)
+void KbmInput::StepNow()
 {
-	const kbm::PadState state = mapper->Tick(dt_s, static_cast<double>(clock.nsecsElapsed()) / 1e9);
+	// Called when a key, a button or the wheel has just changed something. Waiting for the
+	// timer would add up to one tick (4 ms) to every press. This is a step for the keys and
+	// buttons alone: the mouse is measured at the timer's steps as before, over the whole
+	// time between them, so its speed is not disturbed by when a key happens to be pressed.
+	if(!captured || !step_on_input)
+		return;
+	const qint64 now_ns = clock.nsecsElapsed();
+	const double dt = qMax(0.0, static_cast<double>(now_ns - last_tick_ns) / 1e9);
+	last_tick_ns = now_ns;
+	Step(dt, false);
+}
+
+void KbmInput::Step(double dt_s, bool with_aim)
+{
+	const kbm::PadState state = mapper->Tick(dt_s, static_cast<double>(clock.nsecsElapsed()) / 1e9, with_aim);
 	if(state != last_state)
 	{
 		last_state = state;

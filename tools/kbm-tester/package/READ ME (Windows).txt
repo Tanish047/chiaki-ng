@@ -56,8 +56,10 @@ WHAT YOU SEE
 
   Left     The practice range. It moves only by what the mock console received.
   Right    A controller with the pressed buttons lit and the finger on its touchpad, the
-           numbers the mock console received, the bytes of the last packets, and
-           "SAME AS WHAT CHIAKI-NG SENT".
+           numbers the mock console received, "HELD NOW, ALL AT ONCE" (every key and
+           button that is down and what they make together), "LATENCY" (how long each
+           press took to reach the mock console), "SAME AS WHAT CHIAKI-NG SENT", and
+           the bytes of the last packets.
   Bottom   The last key, how the mouse is read, whether the Windows key is kept from
            Windows, the automatic checks, the key set in use, your keys and the place of
            the settings file.
@@ -82,7 +84,7 @@ The packets are built by the same library functions chiaki-ng uses for a real PS
 console decodes the bytes with a decoder of its own.
 
 
-FOURTEEN THINGS TO CHECK
+SIXTEEN THINGS TO CHECK
 
  1. Bottom: "Automatic checks: 30 of 30 ... , 30 of 30 arrive correctly at the mock console".
  2. Click in the window: the top right says CAPTURED and the pointer disappears.
@@ -96,25 +98,50 @@ FOURTEEN THINGS TO CHECK
     "R2 255" shows, and "Hits" goes up. A shot counts only when the crosshair is on the
     target, up and down as well. Try slow, careful aiming and fast turns; F5 to F8 change
     the feel, F9 saves it.
- 6. Hold X and the left mouse button: "R2 128", half way. Let go of X: "R2 255".
- 7. Tap 1, 2, 3 and 4: a dot crosses the touchpad of the controller picture and the range
+ 6. Now all at once, as a game is played: hold W, move the mouse and hold the left mouse
+    button. The figure walks, the view turns and shots fly together. On the right,
+    "HELD NOW, ALL AT ONCE" lists mouse_left + w, and the mock console shows R2 and both
+    sticks at the same time. Add Space or Left Shift on top: nothing drops out.
+    On a laptop touchpad with no mouse, see "ON A LAPTOP TOUCHPAD" below.
+ 7. Watch "LATENCY, KEY TO MOCK CONSOLE" while you press keys: every press is timed, with
+    the average and the slowest of the last 50. Expect well under one thousandth of a
+    second. This is the PC's own share only; the network, the PS5 and the picture coming
+    back are not in it, and they are most of what you will feel in a game.
+ 8. Hold X and the left mouse button: "R2 128", half way. Let go of X: "R2 255".
+ 9. Tap 1, 2, 3 and 4: a dot crosses the touchpad of the controller picture and the range
     says "Touchpad swipe left" (right, up, down).
- 8. Tap Space, Q, V, Esc and the others once each: each one shows on the controller and does
+10. Tap Space, Q, V, Esc and the others once each: each one shows on the controller and does
     something on the range (V opens the map, Esc pauses, Esc again resumes).
- 9. Press the Windows key while captured: the Start menu must NOT open, and the bottom line
+11. Press the Windows key while captured: the Start menu must NOT open, and the bottom line
     says "System keys: kept from the system". After F10 the Windows key works as always.
-10. "SAME AS WHAT CHIAKI-NG SENT" stays at "yes".
-11. Press F10, then T: a box says the console asks for text. Click the window, type a few
+12. "SAME AS WHAT CHIAKI-NG SENT" stays at "yes".
+13. Press F10, then T: a box says the console asks for text. Click the window, type a few
     letters (they must not move the figure), Backspace, then Enter: the range shows
     "The console got the text: ...".
-12. Press F2: the pointer comes back and the settings screen opens. On "Keys" choose a key,
+14. Press F2: the pointer comes back and the settings screen opens. On "Keys" choose a key,
     "Change what it does...", pick another button, Save. Click the window: the key now
     does the new thing.
-13. In the settings screen: "New key set...", give it a name, change a key or two, Save.
+15. In the settings screen: "New key set...", give it a name, change a key or two, Save.
     While playing, F4 changes between "default" and your set; the note and the bottom
     line say which one is in use.
-14. Press F10: the pointer comes back. Click again, then press Alt+Tab: the pointer must be
+16. Press F10: the pointer comes back. Click again, then press Alt+Tab: the pointer must be
     free in the other program, and nothing may stay pressed when you come back.
+
+
+ON A LAPTOP TOUCHPAD
+
+Windows ignores a touchpad's taps for a moment after every key press, so that a palm does
+not move the pointer while you type. With a key held down that moment never ends: no shot
+fires while you walk. The keys are not at fault, and a mouse does not have this.
+
+The tester switches that protection off by itself while the mouse is captured and puts
+your own setting back when you press F10 or leave the window. For that it needs Windows 11
+version 24H2 or later, a Precision Touchpad and no mouse attached. The bottom of the
+window then says: "Touchpad: its taps come through while keys are held."
+
+If it says instead that Windows ignores the taps, do it by hand for play: Settings,
+Bluetooth & devices, Touchpad, Taps, "Touchpad sensitivity" = "Most sensitive". Or attach
+a mouse. With a mouse attached the tester changes nothing.
 
 
 A WORSE LINE, AND THE LOG

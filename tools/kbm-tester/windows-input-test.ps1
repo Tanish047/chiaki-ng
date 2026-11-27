@@ -191,6 +191,14 @@ Start-Sleep -Milliseconds 300
 Hold $VK_1 60                                           # touchpad swipe left
 Start-Sleep -Milliseconds 500
 
+# everything together, as a game is played: walk, look and fire held at the same moment
+[void][KbmInputTest]::Key($VK_W, $true); Start-Sleep -Milliseconds 300
+for ($i = 0; $i -lt 25; $i++) { [void][KbmInputTest]::Move(10, 0); Start-Sleep -Milliseconds 10 }
+[void][KbmInputTest]::LeftButton($true)
+for ($i = 0; $i -lt 40; $i++) { [void][KbmInputTest]::Move(10, 0); Start-Sleep -Milliseconds 10 }
+[void][KbmInputTest]::LeftButton($false); Start-Sleep -Milliseconds 200
+[void][KbmInputTest]::Key($VK_W, $false); Start-Sleep -Milliseconds 500
+
 # the Windows key while playing: it must not open the Start menu or take the window out of front
 Hold $VK_LWIN 80
 Start-Sleep -Milliseconds 1500
@@ -227,6 +235,10 @@ function Check([string]$what, [bool]$ok) {
 }
 $walks = ([regex]::Matches($text, 'console: left stick \(0, -32767\)')).Count
 $offs = ([regex]::Matches($text, 'Keyboard and mouse OFF')).Count
+# one "latency" line for every press that reached the mock console
+$timed = [regex]::Matches($text, 'latency: "([^"]+)" was at the mock console ([0-9.]+) ms')
+$wPresses = @($timed | Where-Object { $_.Groups[1].Value -eq 'w' }).Count
+$times = @($timed | ForEach-Object { [double]::Parse($_.Groups[2].Value, [System.Globalization.CultureInfo]::InvariantCulture) })
 Check "the tester's window came to the front" $inFront
 Check "a click captured the mouse and keyboard" ($text -match 'Keyboard and mouse ON')
 Check "the mouse is read from Windows itself (raw input), not in basic mode" ($text -match 'captured\. Mouse movement: read from the operating system')
@@ -235,10 +247,20 @@ Check "mouse movement arrived as right stick to the right" ($text -match 'right 
 Check "the left mouse button arrived as R2 fully pressed" ($text -match 'console: R2 255')
 Check "X with the left mouse button arrived as R2 half pressed" ($text -match 'console: R2 128')
 Check "key 1 arrived as a touchpad swipe from the right" ($text -match 'console: touch [0-9]+ down at 1460, 540')
+Check "walking and firing were at the mock console at the same moment" ($text -match 'together at the console: [^\r\n]*R2 \+ left stick up')
+Check "walking, firing and looking, all three at the same moment" ($text -match 'together at the console: [^\r\n]*R2 \+ left stick up \+ right stick')
 Check "the Windows key while playing left the tester in front" $stillInFront
-Check "play carried on after the Windows key (W arrived again)" ($walks -ge 2)
+Check "play carried on after the Windows key (the third W press arrived)" ($wPresses -ge 3)
 Check "nothing but F10 gave the mouse back (one OFF note)" ($offs -eq 1)
 Check "no packet was refused" (-not ($text -match 'console refused a packet'))
+if ($times.Count -gt 0) {
+    $average = ($times | Measure-Object -Average).Average
+    $slowest = ($times | Measure-Object -Maximum).Maximum
+    Write-Host ("INFO  latency, from the program being handed a press to the mock console having it: {0} presses timed, average {1:F2} ms, slowest {2:F2} ms" -f $times.Count, $average, $slowest)
+    Check "every press was timed, and at the mock console within a tenth of a second" ($times.Count -ge 6 -and $slowest -lt 100)
+} else {
+    Check "every press was timed, and at the mock console within a tenth of a second" $false
+}
 Write-Host ("INFO  with the mouse free, the Windows key " + $(if ($startOpened) { "took the front away from the tester, as it should (Start menu)" } else { "did not change the window in front on this machine, so the Windows-key check above proves little here" }))
 Write-Host "RESULT: $failed check(s) failed"
 if ($failed -ne 0) { exit 1 }

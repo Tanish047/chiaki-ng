@@ -14,6 +14,7 @@
 #include "kbminput.h"
 #include "kbmmockconsole.h"
 #include "kbmmockgame.h"
+#include "kbmmouse.h"
 #include "kbmsettingsdialog.h"
 
 #include <QApplication>
@@ -134,6 +135,65 @@ kbm::ConsoleState ConsoleStateFor(const std::vector<kbm::Target> &targets, const
 	want.right_x = numbers.right_x;
 	want.right_y = numbers.right_y;
 	return want;
+}
+
+// Which controls are in use at the mock console, in the bits of kbm::ActiveMask, so that a
+// press can be told to have arrived. Buttons go by name, through the same table as above.
+uint32_t ConsoleActive(const kbm::ConsoleState &state)
+{
+	static const struct { kbm::Target target; uint32_t console; } buttons[] = {
+		{ kbm::Target::Cross, kbm::CONSOLE_CROSS }, { kbm::Target::Circle, kbm::CONSOLE_CIRCLE },
+		{ kbm::Target::Square, kbm::CONSOLE_SQUARE }, { kbm::Target::Triangle, kbm::CONSOLE_TRIANGLE },
+		{ kbm::Target::L1, kbm::CONSOLE_L1 }, { kbm::Target::R1, kbm::CONSOLE_R1 },
+		{ kbm::Target::L3, kbm::CONSOLE_L3 }, { kbm::Target::R3, kbm::CONSOLE_R3 },
+		{ kbm::Target::Share, kbm::CONSOLE_CREATE }, { kbm::Target::Options, kbm::CONSOLE_OPTIONS },
+		{ kbm::Target::PS, kbm::CONSOLE_PS }, { kbm::Target::Touchpad, kbm::CONSOLE_TOUCHPAD },
+		{ kbm::Target::DpadUp, kbm::CONSOLE_DPAD_UP }, { kbm::Target::DpadDown, kbm::CONSOLE_DPAD_DOWN },
+		{ kbm::Target::DpadLeft, kbm::CONSOLE_DPAD_LEFT }, { kbm::Target::DpadRight, kbm::CONSOLE_DPAD_RIGHT },
+	};
+	kbm::PadState pad;
+	for(const auto &b : buttons)
+	{
+		if(state.buttons & b.console)
+			pad.buttons |= kbm::TargetButtonBit(b.target);
+	}
+	pad.l2 = state.l2;
+	pad.r2 = state.r2;
+	pad.left_x = state.left_x;
+	pad.left_y = state.left_y;
+	pad.right_x = state.right_x;
+	pad.right_y = state.right_y;
+	pad.touch = state.touches[0].down || state.touches[1].down;
+	return kbm::ActiveMask(pad);
+}
+
+// "R2 + left stick up + right stick": the controls in use at once, for the log. The right
+// stick is named without its direction, because a moving mouse changes that all the time.
+QString DescribeActive(uint32_t active)
+{
+	static const struct { uint32_t bit; const char *name; } names[] = {
+		{ kbm::PAD_CROSS, "Cross" }, { kbm::PAD_CIRCLE, "Circle" }, { kbm::PAD_SQUARE, "Square" }, { kbm::PAD_TRIANGLE, "Triangle" },
+		{ kbm::PAD_L1, "L1" }, { kbm::PAD_R1, "R1" }, { kbm::PAD_L3, "L3" }, { kbm::PAD_R3, "R3" },
+		{ kbm::PAD_SHARE, "Create" }, { kbm::PAD_OPTIONS, "Options" }, { kbm::PAD_PS, "PS" }, { kbm::PAD_TOUCHPAD, "Touchpad" },
+		{ kbm::PAD_DPAD_UP, "D-pad up" }, { kbm::PAD_DPAD_DOWN, "D-pad down" }, { kbm::PAD_DPAD_LEFT, "D-pad left" }, { kbm::PAD_DPAD_RIGHT, "D-pad right" },
+		{ kbm::ACTIVE_L2, "L2" }, { kbm::ACTIVE_R2, "R2" },
+		{ kbm::ACTIVE_LS_UP, "left stick up" }, { kbm::ACTIVE_LS_DOWN, "left stick down" },
+		{ kbm::ACTIVE_LS_LEFT, "left stick left" }, { kbm::ACTIVE_LS_RIGHT, "left stick right" },
+		{ kbm::ACTIVE_RS_LEFT | kbm::ACTIVE_RS_RIGHT | kbm::ACTIVE_RS_UP | kbm::ACTIVE_RS_DOWN, "right stick" },
+		{ kbm::ACTIVE_TOUCH, "touchpad finger" },
+	};
+	QStringList parts;
+	for(const auto &n : names)
+	{
+		if(active & n.bit)
+			parts.append(QString::fromLatin1(n.name));
+	}
+	return parts.join(QStringLiteral(" + "));
+}
+
+QString Milliseconds(double ms)
+{
+	return QStringLiteral("%1 ms").arg(ms, 0, 'f', ms < 10.0 ? 2 : 1);
 }
 
 QString DescribeConsoleState(const kbm::ConsoleState &state)
@@ -408,9 +468,26 @@ class KbmTestWindow : public QWidget
 						? QStringLiteral("read from the operating system") : QStringLiteral("pointer re-centred (basic mode)"))
 					: QStringLiteral("released. Packets so far: stick %1, button %2, refused %3, lost on the test line %4")
 						.arg(console.state_packets).arg(console.history_packets).arg(console.bad_packets).arg(line.dropped));
+				if(captured && !TouchpadText().isEmpty())
+					log.Line(TouchpadText());
+				if(!captured && latency.Count() > logged_latency_count)
+				{
+					logged_latency_count = latency.Count();
+					log.Line(QStringLiteral("latency so far: %1 presses timed; the last %2: average %3, slowest %4")
+						.arg(latency.Count()).arg(latency.Kept()).arg(Milliseconds(latency.Average()), Milliseconds(latency.Slowest())));
+				}
 			});
 			connect(kbm, &KbmInput::InputSeen, this, [this](const QString &name, const QString &does) {
 				last_input = QStringLiteral("\"%1\" -> %2").arg(name, does);
+				// Time the press: from the moment the program was handed it. This runs while
+				// the key's own event is still being handled, before its state is sent.
+				const kbm::Settings &s = kbm->GetSettings();
+				const auto binding = s.bindings.find(name.toStdString());
+				if(binding != s.bindings.end())
+				{
+					const double arrived_ms = NowMs() - static_cast<double>(kbm->EventAgeNs()) / 1e6;
+					latency.Pressed(name.toStdString(), kbm::ActiveMask(kbm::ExpectedStateFor(binding->second, s)), arrived_ms);
+				}
 				text_stale = true;
 			});
 			connect(kbm, &KbmInput::Message, this, [this](const QString &text) {
@@ -489,6 +566,9 @@ class KbmTestWindow : public QWidget
 				}
 				value = next;
 				longest_late_ms = latest_late_ms = 0;
+				latency.Reset(); // the numbers of another line would be mixed in
+				recent_latency.clear();
+				logged_latency_count = 0;
 				log.Line(QStringLiteral("test line: %1 % of packets lost, %2 ms delay").arg(line.loss_percent).arg(line.delay_ms));
 				text_stale = true;
 				e->accept();
@@ -525,6 +605,25 @@ class KbmTestWindow : public QWidget
 		}
 
 	private:
+		double NowMs() const { return static_cast<double>(clock.nsecsElapsed()) / 1e6; }
+
+		// What chiaki-ng found or did about a laptop touchpad when capture began; empty when
+		// there is nothing to say (no touchpad in use, or a system that cannot tell).
+		QString TouchpadText() const
+		{
+			switch(kbm->TouchpadKeys())
+			{
+				case KBM_TOUCHPAD_FREED:
+					return QStringLiteral("Touchpad: its taps come through while keys are held. Windows' touchpad sensitivity is on \"Most sensitive\" while you play and goes back to yours when you stop.");
+				case KBM_TOUCHPAD_FREE:
+					return QStringLiteral("Touchpad: its taps come through while keys are held.");
+				case KBM_TOUCHPAD_HELD_BACK:
+					return QStringLiteral("Touchpad: Windows ignores its taps for a moment after each key press, so a shot may not fire while you walk. Set Touchpad sensitivity to \"Most sensitive\" in Windows' settings, or use a mouse.");
+				default:
+					return QString();
+			}
+		}
+
 		// clicks, mouse movement and keys must reach the window itself, not its parts
 		static void Passive(QWidget *widget)
 		{
@@ -585,6 +684,7 @@ class KbmTestWindow : public QWidget
 				}
 			}
 			log.Line(QStringLiteral("times are seconds since the start. \"key\" and \"mouse\" lines are what the system reported (key repeats left out); \"console\" lines are what the mock console decoded."));
+			log.Line(QStringLiteral("\"together\" lines list everything in use at the mock console at one moment. \"latency\" lines time each press from the program being handed it to the mock console having it."));
 		}
 
 		// what StreamSession does with a new state: hand it to the feedback sender
@@ -646,6 +746,29 @@ class KbmTestWindow : public QWidget
 						logged = level;
 					}
 					log.Line(QStringLiteral("console: %1").arg(event));
+				}
+				// Several controls in use at once: one line each time the set changes. (Not
+				// for the mouse alone: a moving mouse would fill the log.)
+				const uint32_t active = ConsoleActive(console.State());
+				const uint32_t right_stick = kbm::ACTIVE_RS_LEFT | kbm::ACTIVE_RS_RIGHT | kbm::ACTIVE_RS_UP | kbm::ACTIVE_RS_DOWN;
+				const uint32_t without_mouse = active & ~right_stick;
+				if(without_mouse != together_logged)
+				{
+					together_logged = without_mouse;
+					int controls = (active & right_stick) ? 1 : 0;
+					for(uint32_t bits = without_mouse; bits; bits &= bits - 1)
+						controls++;
+					if(without_mouse && controls >= 2)
+						log.Line(QStringLiteral("together at the console: %1").arg(DescribeActive(active)));
+				}
+				// which presses have arrived with this packet, and how long each took
+				for(const kbm::LatencyMeter::Arrival &arrival : latency.ConsoleHas(active, NowMs()))
+				{
+					const QString name = QString::fromStdString(arrival.name);
+					recent_latency.push_back(QStringLiteral("\"%1\" %2").arg(name, Milliseconds(arrival.ms)));
+					if(recent_latency.size() > 3)
+						recent_latency.pop_front();
+					log.Line(QStringLiteral("latency: \"%1\" was at the mock console %2 after the program was handed it").arg(name, Milliseconds(arrival.ms)));
 				}
 			});
 
@@ -723,12 +846,38 @@ class KbmTestWindow : public QWidget
 			out << QStringLiteral("  left stick   x %1   y %2\n").arg(int(got.left_x), 6).arg(int(got.left_y), 6);
 			out << QStringLiteral("  right stick  x %1   y %2\n").arg(int(got.right_x), 6).arg(int(got.right_y), 6);
 			out << QStringLiteral("  L2 %1   R2 %2   (0 to 255)\n").arg(int(got.l2), 3).arg(int(got.r2), 3);
-			out << "\nPACKETS\n";
-			out << "  stick packets " << console.state_packets << "   button packets " << console.history_packets << "\n";
-			out << "  changes " << console.events_applied << "   repeats " << console.repeats_ignored
-				<< "   refused " << console.bad_packets << "   lost " << console.events_lost << "\n";
-			out << "  last stick packet:\n" << Hex(console.LastStatePayload(), 14, QStringLiteral("    ")) << "\n";
-			out << "  last button packet:\n" << Hex(console.LastHistoryPayload(), 14, QStringLiteral("    ")) << "\n";
+
+			// every key and button that is down at this moment, and what they make together
+			out << "\nHELD NOW, ALL AT ONCE\n";
+			const QStringList held = kbm->HeldInputs();
+			if(!kbm->IsCaptured() || held.isEmpty())
+				out << "  nothing\n";
+			else
+			{
+				out << "  " << held.join(QStringLiteral(" + ")) << "\n";
+				const std::string sends = kbm::DescribePadState(kbm->GetPadState());
+				out << "  chiaki-ng sends: " << (sends.empty() ? QStringLiteral("nothing pressed") : QString::fromStdString(sends)) << "\n";
+			}
+
+			out << "\nLATENCY, KEY TO MOCK CONSOLE\n";
+			if(latency.Count() == 0)
+				out << "  press a key or a button\n";
+			else
+			{
+				out << "  last press: \"" << QString::fromStdString(latency.LastName()) << "\"  " << Milliseconds(latency.Last()) << "\n";
+				out << QStringLiteral("  last %1: average %2, slowest %3\n").arg(latency.Kept()).arg(Milliseconds(latency.Average()), Milliseconds(latency.Slowest()));
+				if(!recent_latency.empty())
+				{
+					QStringList parts;
+					for(size_t i = recent_latency.size(); i-- > 0;)
+						parts.append(recent_latency[i]);
+					out << "  " << parts.join(QStringLiteral(", ")) << "\n";
+				}
+			}
+			out << (line.delay_ms > 0 || line.loss_percent > 0
+				? "  (the worse test line is in these numbers)\n"
+				: "  (this PC's part only: no network, PS5 or picture)\n");
+
 			out << "\nSAME AS WHAT CHIAKI-NG SENT\n";
 			if(states_different)
 				out << "  " << QStringLiteral("NO: %1 of %2 states arrived different").arg(states_different).arg(states_sent) << "\n";
@@ -744,11 +893,19 @@ class KbmTestWindow : public QWidget
 			// newest first, so that the latest one shows however little room the window leaves
 			out << "\nLAST CHANGES AT THE CONSOLE (newest first)\n";
 			const std::deque<std::string> &recent = console.RecentEvents();
-			const size_t first = recent.size() > 4 ? recent.size() - 4 : 0;
+			const size_t first = recent.size() > 3 ? recent.size() - 3 : 0;
 			if(recent.empty())
 				out << "  -\n";
 			for(size_t i = recent.size(); i-- > first;)
 				out << "  " << QString::fromStdString(recent[i]) << "\n";
+			// the packet counts and bytes come last: a small window cuts off the end of this column
+			out << "\nPACKETS\n";
+			out << "  stick " << console.state_packets << "   button " << console.history_packets
+				<< "   changes " << console.events_applied << "\n";
+			out << "  repeats " << console.repeats_ignored
+				<< "   refused " << console.bad_packets << "   lost " << console.events_lost << "\n";
+			out << "  last stick packet:\n" << Hex(console.LastStatePayload(), 14, QStringLiteral("    ")) << "\n";
+			out << "  last button packet:\n" << Hex(console.LastHistoryPayload(), 14, QStringLiteral("    ")) << "\n";
 			live->setText(text);
 
 			// the strip along the bottom: what the keyboard and mouse side is doing, and the checks
@@ -763,6 +920,8 @@ class KbmTestWindow : public QWidget
 			if(kbm->IsCaptured())
 				r << "     System keys: " << (kbm->SystemKeysBlocked() ? "kept from the system" : "not blocked");
 			r << "\n";
+			if(kbm->IsCaptured() && !TouchpadText().isEmpty())
+				r << TouchpadText() << "\n";
 			if(!last_message.isEmpty())
 				r << "Note: " << QString(last_message).replace(QLatin1Char('\n'), QLatin1Char(' ')) << "\n";
 			r << "Automatic checks: " << (check.tested - check.failed) << " of " << check.tested << " keys and buttons do what the settings say, "
@@ -814,6 +973,10 @@ class KbmTestWindow : public QWidget
 		QString last_input;
 		QString last_message;
 		QString last_refusal;
+		kbm::LatencyMeter latency;           // every press, from the program being handed it to the mock console having it
+		std::deque<QString> recent_latency;  // the last few, for the screen
+		int logged_latency_count = 0;
+		uint32_t together_logged = 0;        // the controls in use (the mouse apart) at the last "together" line
 		QSet<int> fingers_logged; // touchpad fingers whose "down" line is in the log
 		int l2_logged = 0, r2_logged = 0; // the trigger levels last written to the log
 		QString key_list;

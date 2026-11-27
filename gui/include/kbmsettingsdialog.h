@@ -100,7 +100,8 @@ class KbmSettingsDialog : public QDialog
 			*stop_ms = nullptr, *y_scale = nullptr, *noise_floor = nullptr, *walk_scale = nullptr, *soft_scale = nullptr,
 			*ramp_ms = nullptr, *pulse_ms = nullptr, *swipe_ms = nullptr, *min_press_ms = nullptr, *tick_hz = nullptr;
 		QCheckBox *invert_y = nullptr, *raw = nullptr, *enabled = nullptr, *click_to_capture = nullptr,
-			*show_messages = nullptr, *block_system_keys = nullptr, *console_typing = nullptr;
+			*show_messages = nullptr, *block_system_keys = nullptr, *console_typing = nullptr,
+			*touchpad_with_keys = nullptr;
 };
 
 /// Asks for one key, mouse button or wheel direction. The name is empty when cancelled.

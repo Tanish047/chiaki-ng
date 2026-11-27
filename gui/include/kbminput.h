@@ -116,7 +116,12 @@ class KbmInput : public QObject
 		KbmCheckResult RunBindingCheck();
 
 		/// Advances the mapping by dt seconds. The timer calls this while captured.
-		void Step(double dt_s);
+		/// with_aim = false: for the keys and buttons alone (see kbm::Mapper::Tick).
+		void Step(double dt_s, bool with_aim = true);
+		/// A key, a button or the wheel is worked into the state the moment it arrives
+		/// (true, the default) or at the next step only (false: for tests that step the
+		/// clock themselves and look at one state per step).
+		void SetStepOnInput(bool on) { step_on_input = on; }
 
 		/// The key set in use; empty = the default set.
 		QString Profile() const { return QString::fromStdString(settings.profile); }
@@ -125,6 +130,14 @@ class KbmInput : public QObject
 		bool SwitchProfile(const QString &name, QString *problem = nullptr);
 		/// True while the Windows keys (Windows) or the system shortcuts (macOS) are off.
 		bool SystemKeysBlocked() const { return system_keys_blocked; }
+		/// A laptop touchpad and keys together: what was found or done when capture began
+		/// (a KbmTouchpadKeys value from kbmmouse.h; 0 when the system cannot say).
+		int TouchpadKeys() const { return touchpad_keys; }
+		/// Every key and mouse button that is down now, by its settings-file name.
+		QStringList HeldInputs() const;
+		/// How long ago the key or click being handled right now was handed to the program.
+		/// For timing a press: InputSeen is sent while its event is still being handled.
+		qint64 EventAgeNs() const { return clock.nsecsElapsed() - event_ns; }
 
 		// Typing text. The console opens an on-screen keyboard when a game or menu wants
 		// text. While it is open and the mouse is captured, the keys type instead of
@@ -161,6 +174,7 @@ class KbmInput : public QObject
 		void Notify(const QString &text);
 		void EndNativeMouse();
 		void Tick();
+		void StepNow();
 		void RebuildMapper();
 		QString DescribeTargets(const QString &name) const;
 		QString HotkeyLabel(const QString &action) const;
@@ -184,10 +198,14 @@ class KbmInput : public QObject
 		QPointer<QWindow> seen_window;
 		QTimer *tick_timer = nullptr;
 		QElapsedTimer clock;
-		qint64 last_tick_ns = 0;
+		qint64 last_tick_ns = 0;      // the last step of any kind
+		qint64 last_full_ns = 0;      // the last step that measured the mouse as well
 		qint64 last_refresh_ns = 0;
 		qint64 capture_start_ns = 0;
 		qint64 capture_click_ns = -1; // when a click started capture, to swallow its double click
+		qint64 event_ns = 0;          // when the event being handled arrived
+		int touchpad_keys = 0;
+		bool step_on_input = true;
 #ifdef Q_OS_MACOS
 		bool caps_lock_switches = true;
 #else

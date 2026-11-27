@@ -228,3 +228,18 @@ void kbm_system_keys_unblock(void)
 		pop(g_hotkey_token);
 	g_hotkey_token = NULL;
 }
+
+// macOS has no setting that holds a trackpad's taps back after key presses, so there is
+// nothing to change here.
+void kbm_touchpad_keys_set(bool)
+{
+}
+
+int kbm_touchpad_keys_state(void)
+{
+	return KBM_TOUCHPAD_NOT_KNOWN;
+}
+
+void kbm_touchpad_keys_recover(void)
+{
+}

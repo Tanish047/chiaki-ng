@@ -80,6 +80,161 @@ void RestoreAccessibilityShortcuts()
 	g_access_saved = false;
 }
 
+// --- a laptop touchpad and keys at the same time ---
+//
+// SystemParametersInfo(SPI_GETTOUCHPADPARAMETERS / SPI_SETTOUCHPADPARAMETERS) with a
+// TOUCHPAD_PARAMETERS structure, Windows 11 version 24H2 and later. They are written out here
+// because the build tools' own copy of winuser.h may be older than that.
+struct KbmTouchpadParameters
+{
+	UINT versionNumber;          // TOUCHPAD_PARAMETERS_VERSION_1
+	UINT maxSupportedContacts;
+	UINT legacyTouchpadFeatures;
+	UINT about;                  // bit 0 touchpadPresent, 1 legacyTouchpadPresent, 2 externalMousePresent,
+	                             // 3 touchpadEnabled, 4 touchpadActive, 5 feedbackSupported, 6 clickForceSupported
+	UINT choices;                // the person's on/off settings (taps, two-finger tap, ...)
+	UINT sensitivityLevel;       // 0 most sensitive (nothing held back after key presses) ... 4 least
+	UINT cursorSpeed;
+	UINT feedbackIntensity;
+	UINT clickForceSensitivity;
+	UINT rightClickZoneWidth;
+	UINT rightClickZoneHeight;
+};
+const UINT KBM_SPI_GETTOUCHPADPARAMETERS = 0x00AE;
+const UINT KBM_SPI_SETTOUCHPADPARAMETERS = 0x00AF;
+const UINT KBM_TOUCHPAD_PRESENT = 1u << 0;
+const UINT KBM_TOUCHPAD_EXTERNAL_MOUSE = 1u << 2;
+const UINT KBM_TOUCHPAD_ACTIVE = 1u << 4;
+const UINT KBM_TOUCHPAD_MOST_SENSITIVE = 0;
+
+// The level to put back is also kept in the registry while it is changed, so that a run
+// that ends without warning does not leave the person's touchpad changed for good.
+const wchar_t *const TOUCHPAD_KEY = L"Software\\chiaki-ng-kbm";
+const wchar_t *const TOUCHPAD_VALUE = L"TouchpadSensitivityToPutBack";
+
+bool g_touchpad_allow = true;
+bool g_touchpad_changed = false;
+UINT g_touchpad_level = 0; // the person's own level, to put back
+int g_touchpad_state = KBM_TOUCHPAD_NOT_KNOWN;
+
+bool TouchpadRead(KbmTouchpadParameters *out)
+{
+	KbmTouchpadParameters p = {};
+	p.versionNumber = 1;
+	if(!SystemParametersInfoW(KBM_SPI_GETTOUCHPADPARAMETERS, sizeof(p), &p, 0))
+		return false; // Windows before 11 24H2
+	*out = p;
+	return true;
+}
+
+bool TouchpadSetLevel(UINT level)
+{
+	KbmTouchpadParameters p;
+	if(!TouchpadRead(&p))
+		return false;
+	if(p.sensitivityLevel == level)
+		return true;
+	// every other value is written back as it was read
+	p.sensitivityLevel = level;
+	// First for this session only. Should Windows not take that, stored as the person's
+	// setting, the way the Settings app stores it. (Not announced to every window: that
+	// can take seconds when another program is slow to answer, and the touchpad itself does
+	// not wait for it.)
+	SystemParametersInfoW(KBM_SPI_SETTOUCHPADPARAMETERS, sizeof(p), &p, 0);
+	KbmTouchpadParameters now;
+	if(TouchpadRead(&now) && now.sensitivityLevel == level)
+		return true;
+	p.versionNumber = 1;
+	SystemParametersInfoW(KBM_SPI_SETTOUCHPADPARAMETERS, sizeof(p), &p, SPIF_UPDATEINIFILE);
+	return TouchpadRead(&now) && now.sensitivityLevel == level;
+}
+
+bool TouchpadNoteRead(UINT *level)
+{
+	DWORD value = 0, size = sizeof(value), type = 0;
+	if(RegGetValueW(HKEY_CURRENT_USER, TOUCHPAD_KEY, TOUCHPAD_VALUE, RRF_RT_REG_DWORD, &type, &value, &size) != ERROR_SUCCESS)
+		return false;
+	if(value > 4)
+		return false;
+	*level = value;
+	return true;
+}
+
+void TouchpadNoteWrite(UINT level)
+{
+	HKEY key = nullptr;
+	if(RegCreateKeyExW(HKEY_CURRENT_USER, TOUCHPAD_KEY, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+		return;
+	const DWORD value = level;
+	RegSetValueExW(key, TOUCHPAD_VALUE, 0, REG_DWORD, reinterpret_cast<const BYTE *>(&value), sizeof(value));
+	RegCloseKey(key);
+}
+
+void TouchpadNoteDelete()
+{
+	HKEY key = nullptr;
+	if(RegOpenKeyExW(HKEY_CURRENT_USER, TOUCHPAD_KEY, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS)
+		return;
+	RegDeleteValueW(key, TOUCHPAD_VALUE);
+	RegCloseKey(key);
+}
+
+void TouchpadKeysBegin()
+{
+	if(g_touchpad_changed)
+		return; // in effect already
+	KbmTouchpadParameters p;
+	if(!TouchpadRead(&p))
+	{
+		g_touchpad_state = KBM_TOUCHPAD_NOT_KNOWN;
+		return;
+	}
+	// a level a run that ended without warning left changed is still the person's own level
+	UINT own = p.sensitivityLevel;
+	UINT noted = 0;
+	const bool have_note = TouchpadNoteRead(&noted);
+	if(have_note && p.sensitivityLevel == KBM_TOUCHPAD_MOST_SENSITIVE)
+		own = noted;
+
+	const bool in_use = (p.about & KBM_TOUCHPAD_PRESENT) && (p.about & KBM_TOUCHPAD_ACTIVE) && !(p.about & KBM_TOUCHPAD_EXTERNAL_MOUSE);
+	if(!in_use || !g_touchpad_allow || own == KBM_TOUCHPAD_MOST_SENSITIVE)
+	{
+		// nothing to change. A level left changed by an earlier run goes back now.
+		if(have_note)
+		{
+			if(own != p.sensitivityLevel)
+				TouchpadSetLevel(own);
+			TouchpadNoteDelete();
+		}
+		g_touchpad_state = !in_use ? KBM_TOUCHPAD_NONE
+			: own == KBM_TOUCHPAD_MOST_SENSITIVE ? KBM_TOUCHPAD_FREE : KBM_TOUCHPAD_HELD_BACK;
+		return;
+	}
+
+	TouchpadNoteWrite(own);
+	if(TouchpadSetLevel(KBM_TOUCHPAD_MOST_SENSITIVE))
+	{
+		g_touchpad_level = own;
+		g_touchpad_changed = true;
+		g_touchpad_state = KBM_TOUCHPAD_FREED;
+	}
+	else
+	{
+		TouchpadNoteDelete();
+		g_touchpad_state = KBM_TOUCHPAD_HELD_BACK;
+	}
+}
+
+void TouchpadKeysEnd()
+{
+	if(!g_touchpad_changed)
+		return;
+	g_touchpad_changed = false;
+	if(TouchpadSetLevel(g_touchpad_level))
+		TouchpadNoteDelete();
+	// had it not gone back, the note stays, and the next start tries again
+}
+
 /// Holds the pointer on the middle pixel of the stream window, so clicks keep landing on it.
 void ClipToTargetCentre()
 {
@@ -203,6 +358,7 @@ bool kbm_mouse_capture_begin(void *native_window, KbmMouseDeltaFn fn, void *user
 	g_active = true;
 	ClipToTargetCentre();
 	DisableAccessibilityShortcuts();
+	TouchpadKeysBegin();
 	return true;
 }
 
@@ -222,6 +378,7 @@ void kbm_mouse_capture_end(void)
 	RegisterRawInputDevices(&device, 1, sizeof(device));
 	ClipCursor(nullptr);
 	RestoreAccessibilityShortcuts();
+	TouchpadKeysEnd();
 	g_target = nullptr;
 	g_fn = nullptr;
 	g_user = nullptr;
@@ -277,4 +434,28 @@ void kbm_system_keys_unblock(void)
 	g_key_target = nullptr;
 	g_key_fn = nullptr;
 	g_key_user = nullptr;
+}
+
+void kbm_touchpad_keys_set(bool allow)
+{
+	g_touchpad_allow = allow;
+}
+
+int kbm_touchpad_keys_state(void)
+{
+	return g_touchpad_state;
+}
+
+void kbm_touchpad_keys_recover(void)
+{
+	UINT noted = 0;
+	if(g_touchpad_changed || !TouchpadNoteRead(&noted))
+		return;
+	KbmTouchpadParameters p;
+	if(!TouchpadRead(&p))
+		return;
+	// only a level this program itself set is undone: if the person has chosen another one
+	// since, theirs stays
+	if(p.sensitivityLevel != KBM_TOUCHPAD_MOST_SENSITIVE || TouchpadSetLevel(noted))
+		TouchpadNoteDelete();
 }

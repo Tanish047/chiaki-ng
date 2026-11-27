@@ -344,6 +344,7 @@ static bool SameSettings(const Settings &a, const Settings &b)
 {
 	return a.enabled == b.enabled && a.tick_hz == b.tick_hz && a.click_to_capture == b.click_to_capture
 		&& a.show_messages == b.show_messages && Close(a.min_press_ms, b.min_press_ms) && a.block_system_keys == b.block_system_keys && a.console_typing == b.console_typing
+		&& a.touchpad_with_keys == b.touchpad_with_keys
 		&& Close(a.mouse.full_speed, b.mouse.full_speed) && Close(a.mouse.exponent, b.mouse.exponent)
 		&& Close(a.mouse.anti_deadzone, b.mouse.anti_deadzone) && Close(a.mouse.smoothing_ms, b.mouse.smoothing_ms)
 		&& Close(a.mouse.stop_ms, b.mouse.stop_ms) && Close(a.mouse.y_scale, b.mouse.y_scale) && a.mouse.invert_y == b.mouse.invert_y
@@ -690,6 +691,192 @@ static void TestKeySets()
 	}
 	CHECK(ParseSettings("[general]\nblock_system_keys = false\n[mouse]\nraw = false\n", &s, &error) && !s.block_system_keys && !s.mouse.raw, "both can be switched off");
 	CHECK(AllHotkeyActions().size() == 8, "eight hotkey actions");
+	// a laptop touchpad together with keys
+	CHECK(d.touchpad_with_keys, "touchpad taps are let through while keys are held, unless switched off");
+	CHECK(ParseSettings("[general]\ntouchpad_with_keys = false\n", &s, &error) && !s.touchpad_with_keys, "and it can be switched off");
+	{
+		std::vector<NamedSettings> pad(1);
+		pad[0].settings = DefaultSettings();
+		pad[0].settings.touchpad_with_keys = false;
+		CHECK(ParseSettings(WriteSettingsText(pad, ""), &s, &error) && !s.touchpad_with_keys, "the settings screen writes it out");
+		CHECK(ParseSettings(DefaultSettingsText(), &s, &error) && s.touchpad_with_keys, "the file written on first use has it on");
+	}
+}
+
+// Several controls at once: what a game is played with. Walking, looking and firing are
+// held together and must all be in the same state, and letting one go must leave the others.
+static void TestTogether()
+{
+	Settings s = TestSettings(1000, 1.0, 0.0, 0, 0, 1);
+	s.min_press_ms = 0;
+	Mapper m(s);
+	m.InputDown("w");
+	m.InputDown("mouse_left");
+	m.FeedMouse(4.0, 0.0);
+	PadState p = m.Tick(0.004, 1.0);
+	CHECK(p.left_y < -30000 && p.r2 == 255 && p.right_x > 30000, "walk + fire + look are all in one state");
+	CHECK(ActiveMask(p) == (ACTIVE_LS_UP | ACTIVE_R2 | ACTIVE_RS_RIGHT), "and nothing else is");
+	CHECK(m.Held().size() == 2 && m.Held().count("w") && m.Held().count("mouse_left"), "both inputs are reported as held");
+
+	m.InputDown("d");
+	m.InputDown("left shift");
+	m.InputDown("mouse_right");
+	m.InputDown("space");
+	m.FeedMouse(0.0, -4.0);
+	p = m.Tick(0.004, 1.004);
+	CHECK(p.left_y < 0 && p.left_x > 0 && p.r2 == 255 && p.l2 == 255 && (p.buttons & PAD_CROSS) && (p.buttons & PAD_SQUARE) && p.right_y < 0,
+		"six inputs at once: diagonal walk, both triggers, two buttons, looking up");
+	CHECK(m.Held().size() == 6, "six inputs held");
+
+	m.InputUp("mouse_left");
+	p = m.Tick(0.004, 1.008);
+	CHECK(p.r2 == 0 && p.l2 == 255 && p.left_y < 0 && p.left_x > 0 && (p.buttons & PAD_CROSS) && (p.buttons & PAD_SQUARE), "letting the shot go leaves everything else pressed");
+	m.InputUp("w");
+	p = m.Tick(0.004, 1.012);
+	CHECK(p.left_y == 0 && p.left_x > 30000 && p.l2 == 255 && (p.buttons & PAD_CROSS), "letting W go leaves D, L2 and the buttons");
+	m.InputDown("mouse_left");
+	p = m.Tick(0.004, 1.016);
+	CHECK(p.r2 == 255 && p.left_x > 30000, "firing again while still moving");
+	m.ReleaseAll();
+	CHECK(m.Tick(0.004, 2.0) == PadState() && m.Held().empty(), "everything let go");
+
+	// every pair of keys from the default settings, held together: each must still do what
+	// it does alone (keys that pull one stick opposite ways are the one exception)
+	const Settings d = DefaultSettings();
+	int pairs = 0, wrong = 0;
+	for(const auto &a : d.bindings)
+	{
+		for(const auto &b : d.bindings)
+		{
+			if(a.first >= b.first || a.first.rfind("wheel", 0) == 0 || b.first.rfind("wheel", 0) == 0)
+				continue;
+			Settings at_once = d;
+			at_once.ramp_ms = 0;
+			const uint32_t one = ActiveMask(ExpectedStateFor(a.second, at_once));
+			const uint32_t two = ActiveMask(ExpectedStateFor(b.second, at_once));
+			const uint32_t sticks = ACTIVE_LS_LEFT | ACTIVE_LS_RIGHT | ACTIVE_LS_UP | ACTIVE_LS_DOWN | ACTIVE_RS_LEFT | ACTIVE_RS_RIGHT | ACTIVE_RS_UP | ACTIVE_RS_DOWN;
+			if(((one | two) & sticks) && ((one & ACTIVE_LS_LEFT && two & ACTIVE_LS_RIGHT) || (one & ACTIVE_LS_RIGHT && two & ACTIVE_LS_LEFT)
+				|| (one & ACTIVE_LS_UP && two & ACTIVE_LS_DOWN) || (one & ACTIVE_LS_DOWN && two & ACTIVE_LS_UP)))
+				continue; // A with D, W with S: the stick is in the middle, as on a controller
+			if((one & ACTIVE_TOUCH) && (two & ACTIVE_TOUCH))
+				continue; // two swipes are done one after the other
+			Mapper both(at_once);
+			both.InputDown(a.first);
+			both.InputDown(b.first);
+			const uint32_t got = ActiveMask(both.Tick(0.004, 1.0));
+			pairs++;
+			if((got & (one | two)) != (one | two))
+			{
+				wrong++;
+				std::printf("FAIL  \"%s\" + \"%s\" held together lose something\n", a.first.c_str(), b.first.c_str());
+			}
+		}
+	}
+	CHECK(pairs > 300 && wrong == 0, "every pair of default keys works held together");
+}
+
+// A step for the keys alone, made the moment a key changes, must not disturb the mouse: its
+// speed is distance over the whole time since it was last measured.
+static void TestKeysOnlyStep()
+{
+	Settings s = TestSettings(1000, 1.0, 0.0, 0, 50, 1);   // no smoothing: speed shows at once
+	s.min_press_ms = 0;
+	Mapper plain(s), split(s);
+	// 2 counts in 4 ms = 500 counts a second = half deflection, however the 4 ms are cut up
+	plain.FeedMouse(2.0, 0.0);
+	const PadState want = plain.Tick(0.004, 1.004);
+	split.FeedMouse(2.0, 0.0);
+	split.InputDown("w");
+	PadState key_step = split.Tick(0.0005, 1.0005, false);
+	CHECK(key_step.left_y < -30000 && key_step.right_x == 0, "the key is in the state at once; the mouse is not measured yet");
+	split.InputDown("mouse_left");
+	key_step = split.Tick(0.0015, 1.002, false);
+	CHECK(key_step.r2 == 255 && key_step.left_y < -30000 && key_step.right_x == 0, "a second key 1.5 ms later, the first still held");
+	const PadState full = split.Tick(0.002, 1.004);
+	CHECK(full.right_x == want.right_x && want.right_x > 16000 && want.right_x < 16800, "the mouse's speed is the same as without the key steps");
+	CHECK(full.r2 == 255 && full.left_y < -30000, "and the keys are still there");
+	// between full steps the mouse's part stays as it was
+	split.FeedMouse(4.0, 0.0);
+	key_step = split.Tick(0.001, 1.005, false);
+	CHECK(key_step.right_x == full.right_x, "a keys-only step leaves the right stick where the mouse put it");
+	const PadState next = split.Tick(0.003, 1.008);
+	CHECK(next.right_x > 32000, "4 counts in 4 ms is full deflection at the next full step");
+	// with the trigger travelling (ramp_ms), key steps and full steps add up to the same travel
+	Settings ramp = s;
+	ramp.ramp_ms = 100;
+	Mapper a(ramp), b(ramp);
+	a.InputDown("mouse_left");
+	b.InputDown("mouse_left");
+	a.Tick(0.010, 2.010);
+	a.Tick(0.010, 2.020);
+	b.Tick(0.004, 2.004, false);
+	b.Tick(0.006, 2.010);
+	b.Tick(0.003, 2.013, false);
+	const PadState ramp_b = b.Tick(0.007, 2.020);
+	const PadState ramp_a = a.Tick(0.0, 2.020);
+	CHECK(ramp_a.r2 == ramp_b.r2 && ramp_a.r2 > 45 && ramp_a.r2 < 57, "a travelling trigger is as far after 20 ms either way");
+	split.ReleaseAll();
+	CHECK(split.Tick(0.004, 3.0, false) == PadState(), "letting everything go clears the mouse's part as well");
+}
+
+// The latency meter: a press is timed from when it is handed over to when the console shows it.
+static void TestLatency()
+{
+	PadState fire;
+	fire.r2 = 255;
+	PadState walk;
+	walk.left_y = -32767;
+	CHECK(ActiveMask(PadState()) == 0 && ActiveMask(fire) == ACTIVE_R2 && ActiveMask(walk) == ACTIVE_LS_UP, "which controls are in use");
+	PadState many;
+	many.buttons = PAD_CROSS | PAD_PS;
+	many.l2 = 1;
+	many.right_x = -5;
+	many.right_y = 5;
+	many.touch = true;
+	CHECK(ActiveMask(many) == (PAD_CROSS | PAD_PS | ACTIVE_L2 | ACTIVE_RS_LEFT | ACTIVE_RS_DOWN | ACTIVE_TOUCH), "buttons, a trigger, a stick and the touchpad together");
+
+	LatencyMeter meter;
+	CHECK(meter.Count() == 0 && meter.Kept() == 0 && Close(meter.Average(), 0) && Close(meter.Slowest(), 0), "nothing timed yet");
+	meter.Pressed("w", ACTIVE_LS_UP, 100.0);
+	CHECK(meter.Waiting() == 1 && meter.ConsoleHas(0, 100.5).empty(), "not there yet");
+	std::vector<LatencyMeter::Arrival> got = meter.ConsoleHas(ACTIVE_LS_UP, 102.5);
+	CHECK(got.size() == 1 && got[0].name == "w" && Close(got[0].ms, 2.5) && meter.Count() == 1 && meter.Waiting() == 0, "arrived 2.5 ms after the press");
+	CHECK(meter.LastName() == "w" && Close(meter.Last(), 2.5), "and remembered as the last one");
+
+	// fire while still walking: the walk is at the console already, only the shot is timed
+	meter.Pressed("mouse_left", ACTIVE_R2, 200.0);
+	got = meter.ConsoleHas(ACTIVE_LS_UP | ACTIVE_R2, 200.5);
+	CHECK(got.size() == 1 && got[0].name == "mouse_left" && Close(got[0].ms, 0.5), "a second control arrives while the first is held");
+	CHECK(Close(meter.Average(), 1.5) && Close(meter.Slowest(), 2.5) && meter.Kept() == 2, "average and slowest of the two");
+
+	// a key whose control is in use already (two keys for the same button) is not timed
+	meter.Pressed("up", ACTIVE_LS_UP, 300.0);
+	CHECK(meter.Waiting() == 0, "nothing to wait for when the control is in use already");
+	// a key that presses nothing by itself (walk, soft) is not timed
+	meter.Pressed("x", 0, 300.0);
+	CHECK(meter.Waiting() == 0, "nor for a key that presses nothing by itself");
+	// two presses on their way together arrive in the order they were made
+	meter.ConsoleHas(0, 400.0);
+	meter.Pressed("space", PAD_SQUARE, 401.0);
+	meter.Pressed("f", PAD_TRIANGLE, 402.0);
+	meter.Pressed("space", PAD_SQUARE, 403.0);
+	CHECK(meter.Waiting() == 2, "the same key again while it is on its way counts once");
+	got = meter.ConsoleHas(PAD_SQUARE | PAD_TRIANGLE, 405.0);
+	CHECK(got.size() == 2 && got[0].name == "space" && Close(got[0].ms, 4.0) && got[1].name == "f" && Close(got[1].ms, 3.0), "two presses arriving in one packet");
+	// a press that never shows (A while D is held: the stick stays in the middle) is forgotten
+	meter.Pressed("a", ACTIVE_LS_LEFT, 500.0);
+	CHECK(meter.ConsoleHas(0, 600.0).empty() && meter.Waiting() == 1, "still waited for after 100 ms");
+	CHECK(meter.ConsoleHas(0, 3600.0).empty() && meter.Waiting() == 0 && meter.Count() == 4, "and given up after three seconds, without being counted");
+	// only the last 50 are kept for the average
+	for(int i = 0; i < 60; i++)
+	{
+		meter.ConsoleHas(0, 10000.0 + i * 10);
+		meter.Pressed("r", PAD_CIRCLE, 10001.0 + i * 10);
+		meter.ConsoleHas(PAD_CIRCLE, 10002.0 + i * 10);
+	}
+	CHECK(meter.Kept() == LatencyMeter::KEPT && Close(meter.Average(), 1.0) && Close(meter.Slowest(), 1.0) && meter.Count() == 64, "the average is over the last fifty presses");
+	meter.Reset();
+	CHECK(meter.Count() == 0 && meter.Kept() == 0 && meter.Waiting() == 0 && meter.LastName().empty(), "and a reset starts again");
 }
 
 static void CheckEveryBinding(const Settings &s, const char *label, bool print)
@@ -735,6 +922,9 @@ int main(int argc, char **argv)
 	TestTriggersAndSwipes();
 	TestKeySets();
 	TestMouseSource();
+	TestTogether();
+	TestKeysOnlyStep();
+	TestLatency();
 	CheckEveryBinding(DefaultSettings(), "built-in defaults", false);
 
 	if(argc > 1)

@@ -54,4 +54,29 @@ bool kbm_system_keys_block(void *native_window, KbmSystemKeyFn fn, void *user);
 /// Puts the system's keys back. Safe to call when nothing is blocked.
 void kbm_system_keys_unblock(void);
 
+/// A laptop touchpad and keys at the same time (Windows).
+///
+/// Windows ignores a Precision Touchpad's taps, and movement that starts, for a moment after
+/// every key press, so that a palm resting on the pad does not move the pointer while typing
+/// (Settings: "Touchpad sensitivity"). In a game that means no shot while a movement key is
+/// held. With allow = true, kbm_mouse_capture_begin asks Windows for "Most sensitive" (nothing
+/// held back) when the touchpad is the only pointing device, and kbm_mouse_capture_end puts
+/// the person's own level back. With a mouse attached nothing is changed: the mouse is what
+/// is being played with, and the protection is wanted. Needs Windows 11 24H2 or later;
+/// older Windows, and other systems, change nothing.
+enum KbmTouchpadKeys
+{
+	KBM_TOUCHPAD_NOT_KNOWN = 0, // this system cannot say (or capture has not begun)
+	KBM_TOUCHPAD_NONE,          // no touchpad in use: none, switched off, or a mouse is attached
+	KBM_TOUCHPAD_FREE,          // a touchpad, and nothing was being held back
+	KBM_TOUCHPAD_FREED,         // a touchpad; holding back is switched off until capture ends
+	KBM_TOUCHPAD_HELD_BACK      // a touchpad; Windows holds its taps back after key presses
+};
+void kbm_touchpad_keys_set(bool allow);
+/// What the last kbm_mouse_capture_begin found or did.
+int kbm_touchpad_keys_state(void);
+/// Call once when the program starts: puts back a level that a run which ended without
+/// warning (a crash, a power cut) left changed.
+void kbm_touchpad_keys_recover(void);
+
 #endif // CHIAKI_KBMMOUSE_H

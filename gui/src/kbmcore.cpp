@@ -34,6 +34,11 @@ console_typing = false       # true: the stream asks the console to report its o
                              # the keyboard then types into it (Enter sends, Esc cancels). Off by
                              # default: chiaki-ng itself keeps this part of the connection switched
                              # off, and it has not been tried with a console yet.
+touchpad_with_keys = true    # Windows, playing on a laptop touchpad with no mouse attached: Windows
+                             # ignores touchpad taps for a moment after every key press, so a shot
+                             # would not fire while you walk. With true, that is switched off while
+                             # you play ("Touchpad sensitivity: Most sensitive") and put back when
+                             # you stop. Needs Windows 11 24H2 or later.
 profile = ""                 # the key set in use: "" is the default set below. F4 switches while
                              # playing. See the end of this file for key sets for other games.
 
@@ -787,6 +792,7 @@ bool ApplyDocument(const Document &doc, Settings *s, std::string *error, const s
 		|| !ReadNumber(doc, "general", "min_press_ms", &s->min_press_ms, error)
 		|| !ReadBool(doc, "general", "block_system_keys", &s->block_system_keys, error)
 		|| !ReadBool(doc, "general", "console_typing", &s->console_typing, error)
+		|| !ReadBool(doc, "general", "touchpad_with_keys", &s->touchpad_with_keys, error)
 		|| !ApplyValueSections(doc, std::string(), s, error))
 		return false;
 
@@ -1219,6 +1225,7 @@ std::string WriteSettingsText(const std::vector<NamedSettings> &sets, const std:
 	out += "min_press_ms = " + Number(base.min_press_ms) + "\n";
 	out += std::string("block_system_keys = ") + (base.block_system_keys ? "true" : "false") + "\n";
 	out += std::string("console_typing = ") + (base.console_typing ? "true" : "false") + "\n";
+	out += std::string("touchpad_with_keys = ") + (base.touchpad_with_keys ? "true" : "false") + "\n";
 	bool active_exists = false;
 	for(size_t i = 1; i < sets.size(); i++)
 		active_exists = active_exists || sets[i].name == active;
@@ -1425,10 +1432,12 @@ void Mapper::ReleaseAll()
 	swiping = false;
 	l2_level = r2_level = 0.0;
 	aim.Reset();
+	last_aim = { 0.0, 0.0 };
+	aim_wait_s = 0.0;
 	last_sticks[0] = last_sticks[1] = last_sticks[2] = last_sticks[3] = 0.0;
 }
 
-PadState Mapper::Tick(double dt_s, double now_s)
+PadState Mapper::Tick(double dt_s, double now_s, bool with_aim)
 {
 	bool active[static_cast<size_t>(Target::Count)] = {};
 	for(const std::string &name : held)
@@ -1465,7 +1474,15 @@ PadState Mapper::Tick(double dt_s, double now_s)
 		ly *= walk_scale;
 	}
 
-	std::pair<double, double> aim_out = aim.Update(dt_s);
+	std::pair<double, double> aim_out = last_aim;
+	if(with_aim)
+	{
+		// mouse speed is distance / time: the time is all of it since the last full step
+		aim_out = last_aim = aim.Update(dt_s + aim_wait_s);
+		aim_wait_s = 0.0;
+	}
+	else
+		aim_wait_s += std::max(0.0, dt_s);
 	double rx = aim_out.first + on(Target::RsRight) - on(Target::RsLeft);
 	double ry = aim_out.second + on(Target::RsUp) - on(Target::RsDown);
 	ClampUnit(&rx, &ry);
@@ -1623,6 +1640,109 @@ std::string DescribePadState(const PadState &state)
 	stick("left stick", state.left_x, state.left_y);
 	stick("right stick", state.right_x, state.right_y);
 	return out.empty() ? "nothing pressed" : out;
+}
+
+uint32_t ActiveMask(const PadState &state)
+{
+	uint32_t mask = state.buttons & 0xffffu;
+	if(state.l2)
+		mask |= ACTIVE_L2;
+	if(state.r2)
+		mask |= ACTIVE_R2;
+	if(state.left_x < 0)
+		mask |= ACTIVE_LS_LEFT;
+	if(state.left_x > 0)
+		mask |= ACTIVE_LS_RIGHT;
+	if(state.left_y < 0)
+		mask |= ACTIVE_LS_UP;
+	if(state.left_y > 0)
+		mask |= ACTIVE_LS_DOWN;
+	if(state.right_x < 0)
+		mask |= ACTIVE_RS_LEFT;
+	if(state.right_x > 0)
+		mask |= ACTIVE_RS_RIGHT;
+	if(state.right_y < 0)
+		mask |= ACTIVE_RS_UP;
+	if(state.right_y > 0)
+		mask |= ACTIVE_RS_DOWN;
+	if(state.touch)
+		mask |= ACTIVE_TOUCH;
+	return mask;
+}
+
+// --------------------------------------------------------------------------
+// Latency of each press
+// --------------------------------------------------------------------------
+void LatencyMeter::Reset()
+{
+	waiting.clear();
+	recent.clear();
+	last_name.clear();
+	last_ms = 0.0;
+	count = 0;
+}
+
+void LatencyMeter::Pressed(const std::string &name, uint32_t should_be_active, double now_ms)
+{
+	// nothing to wait for: the input presses nothing by itself (walk, soft), or what it
+	// presses is at the console already through another key
+	if(!should_be_active || (console_active & should_be_active) == should_be_active)
+		return;
+	// the same key again while its first press is still on its way: the first one counts
+	for(const Press &press : waiting)
+	{
+		if(press.name == name)
+			return;
+	}
+	if(waiting.size() >= 64)
+		waiting.erase(waiting.begin());
+	waiting.push_back({ name, should_be_active, now_ms });
+}
+
+std::vector<LatencyMeter::Arrival> LatencyMeter::ConsoleHas(uint32_t active, double now_ms)
+{
+	console_active = active;
+	std::vector<Arrival> arrived;
+	for(auto it = waiting.begin(); it != waiting.end();)
+	{
+		if((active & it->mask) == it->mask)
+		{
+			Arrival arrival;
+			arrival.name = it->name;
+			arrival.ms = std::max(0.0, now_ms - it->at_ms);
+			arrived.push_back(arrival);
+			last_name = arrival.name;
+			last_ms = arrival.ms;
+			count++;
+			recent.push_back(arrival.ms);
+			if(recent.size() > KEPT)
+				recent.erase(recent.begin());
+			it = waiting.erase(it);
+		}
+		else if(now_ms - it->at_ms > 3000.0)
+			it = waiting.erase(it); // it never showed at the console (cancelled out, or let go at once on a lossy line)
+		else
+			++it;
+	}
+	return arrived;
+}
+
+double LatencyMeter::Average() const
+{
+	if(recent.empty())
+		return 0.0;
+	double sum = 0.0;
+	for(double ms : recent)
+		sum += ms;
+	return sum / static_cast<double>(recent.size());
+}
+
+double LatencyMeter::Slowest() const
+{
+	double slowest = 0.0;
+	for(double ms : recent)
+		slowest = std::max(slowest, ms);
+	return slowest;
 }
 
 } // namespace kbm

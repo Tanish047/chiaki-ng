@@ -125,6 +125,7 @@ struct Settings
 	double min_press_ms = 40.0;   // a shorter key press or click is held this long (0 = off)
 	bool block_system_keys = true; // while captured: Windows key (Windows), Mission Control and the like (macOS) are off
 	bool console_typing = false;  // ask the console to report its on-screen keyboard, so that the keyboard can type into it
+	bool touchpad_with_keys = true; // Windows, laptop touchpad only: its taps are let through while keys are held
 	double soft_scale = 0.5;      // how far L2 / R2 go while the "soft" key is held
 	double ramp_ms = 0.0;         // time a trigger takes from released to full (0 = at once)
 	double swipe_ms = 160.0;      // how long a touchpad swipe lasts
@@ -259,10 +260,15 @@ class Mapper
 		void Pulse(const std::string &name, double now_s);
 		void FeedMouse(double dx, double dy) { aim.Feed(dx, dy); }
 		void ReleaseAll();
-		PadState Tick(double dt_s, double now_s);
+		/// The state now. with_aim = false is a step for the keys and buttons alone, made the
+		/// moment one of them changes: the mouse's part of the state stays as the last full
+		/// step left it, and the next full step measures the mouse over the whole time since.
+		PadState Tick(double dt_s, double now_s, bool with_aim = true);
 
 		MouseAim &Aim() { return aim; }
 		const std::vector<Target> *TargetsFor(const std::string &name) const;
+		/// Every key and mouse button that is down now, by its settings-file name.
+		const std::set<std::string> &Held() const { return held; }
 		/// Stick values of the last Tick before rounding: lx, ly, rx, ry with y up = positive.
 		const double *LastSticks() const { return last_sticks; }
 
@@ -290,6 +296,8 @@ class Mapper
 		uint8_t next_swipe_id = 0;
 		void QueueSwipes(const std::vector<Target> &targets);
 		double last_sticks[4] = { 0.0, 0.0, 0.0, 0.0 };
+		std::pair<double, double> last_aim { 0.0, 0.0 }; // the mouse's part of the right stick at the last full step
+		double aim_wait_s = 0.0;                         // time covered by keys-only steps since then
 };
 
 /// The state a single input should produce on its own, worked out from the settings alone
@@ -299,6 +307,63 @@ PadState ExpectedStateFor(const std::vector<Target> &targets, const Settings &se
 
 /// "Cross, R1" style text for display.
 std::string DescribePadState(const PadState &state);
+
+/// Which controls are in use in a state, one bit each: the sixteen buttons as in
+/// PadState::buttons, then the two triggers, each stick direction and the touchpad finger.
+/// Two states "press the same things" when their bits are the same, however far a trigger or
+/// a stick has travelled.
+enum ActiveBit : uint32_t
+{
+	ACTIVE_L2 = 1u << 16, ACTIVE_R2 = 1u << 17,
+	ACTIVE_LS_LEFT = 1u << 18, ACTIVE_LS_RIGHT = 1u << 19, ACTIVE_LS_UP = 1u << 20, ACTIVE_LS_DOWN = 1u << 21,
+	ACTIVE_RS_LEFT = 1u << 22, ACTIVE_RS_RIGHT = 1u << 23, ACTIVE_RS_UP = 1u << 24, ACTIVE_RS_DOWN = 1u << 25,
+	ACTIVE_TOUCH = 1u << 26
+};
+uint32_t ActiveMask(const PadState &state);
+
+/// Times every press: from the moment the program is handed a key or button to the moment
+/// the console has what it presses. Pressed() is told what the input should make active (the
+/// ActiveMask of ExpectedStateFor); ConsoleHas() is told what is active at the console after
+/// each change there. A press whose controls are active already, or that never shows (A while
+/// D is held cancels out), is not timed. All times are milliseconds on one clock.
+class LatencyMeter
+{
+	public:
+		enum { KEPT = 50 }; // the average and the slowest are over this many presses
+
+		struct Arrival
+		{
+			std::string name;
+			double ms = 0.0;
+		};
+
+		void Pressed(const std::string &name, uint32_t should_be_active, double now_ms);
+		/// Returns the presses that have arrived with this change, oldest first.
+		std::vector<Arrival> ConsoleHas(uint32_t active, double now_ms);
+		void Reset();
+
+		int Count() const { return count; }                 // presses timed since Reset
+		int Waiting() const { return static_cast<int>(waiting.size()); }
+		const std::string &LastName() const { return last_name; }
+		double Last() const { return last_ms; }
+		double Average() const;                              // of the last KEPT
+		double Slowest() const;                              // of the last KEPT
+		int Kept() const { return static_cast<int>(recent.size()); }
+
+	private:
+		struct Press
+		{
+			std::string name;
+			uint32_t mask;
+			double at_ms;
+		};
+		std::vector<Press> waiting;
+		std::vector<double> recent;
+		uint32_t console_active = 0;
+		std::string last_name;
+		double last_ms = 0.0;
+		int count = 0;
+};
 
 } // namespace kbm
 

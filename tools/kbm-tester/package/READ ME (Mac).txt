@@ -65,6 +65,15 @@ LOOK AT THESE FIRST ON A MAC
 6. Hold X and the left mouse button: "R2 128". Let go of X: "R2 255".
 7. Tap 1, 2, 3, 4: a dot crosses the touchpad of the controller picture.
 8. F10, then T, click, type a few letters, Return: "The console got the text: ...".
+9. All at once, as a game is played: hold W, move the mouse and hold the left mouse button.
+   The figure walks, the view turns and shots fly together. On the right, "HELD NOW, ALL
+   AT ONCE" lists mouse_left + w, and the mock console shows R2 and both sticks at the
+   same time. On a MacBook's trackpad: if a tap does not register while a key is held,
+   press the trackpad to click instead of tapping, or use a mouse. That has not been
+   tried on a Mac yet.
+10. Watch "LATENCY, KEY TO MOCK CONSOLE" while you press keys: every press is timed, with
+   the average and the slowest of the last 50. This is the Mac's own share only; the
+   network, the PS5 and the picture coming back are not in it.
 
 Every start writes ps5_kbm_test_log.txt into your home folder, next to the settings file
 ps5_kbm_settings.toml. If anything looks wrong, send me that file.
