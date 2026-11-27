@@ -49,7 +49,12 @@ jobs:
           if otool -L build-kbm-tester/chiaki-kbm-tester.app/Contents/MacOS/chiaki-kbm-tester | grep -E '/opt/homebrew|/usr/local'; then
             echo "the program still needs files from Homebrew"; exit 1
           fi
-          hdiutil create -volname "chiaki-ng keyboard and mouse tester" -srcfolder build-kbm-tester/chiaki-kbm-tester.app chiaki-kbm-tester-macos-arm64.dmg
+          mkdir dmg-root
+          ditto build-kbm-tester/chiaki-kbm-tester.app dmg-root/chiaki-kbm-tester.app
+          cp "tools/kbm-tester/package/READ ME (Mac).txt" "dmg-root/READ ME.txt"
+          cp KEYBOARD_MOUSE.md dmg-root/
+          codesign --verify --deep --verbose=2 dmg-root/chiaki-kbm-tester.app
+          hdiutil create -volname "chiaki-ng keyboard and mouse tester" -srcfolder dmg-root chiaki-kbm-tester-macos-arm64.dmg
 
       - name: Automatic checks from the packaged app, on the Mac's own screen system
         timeout-minutes: 5
@@ -78,12 +83,14 @@ jobs:
             msystem: mingw64
             prefix: /mingw64
             package: chiaki-ng-kbm-tester-win64
+            readme: "READ ME (Windows).txt"
             extra: ""
           - label: ARM
             os: windows-11-arm
             msystem: clangarm64
             prefix: /clangarm64
             package: chiaki-ng-kbm-tester-winarm64
+            readme: "READ ME (Windows on ARM).txt"
             extra: "compiler-rt:p"
     defaults:
       run:
@@ -143,6 +150,14 @@ jobs:
             done
           done
           cp KEYBOARD_MOUSE.md FIRST_CONNECTION.md "$package/"
+          # notes and the check script, with Windows line ends
+          sed 's/$/\r/' "tools/kbm-tester/package/${{ matrix.readme }}" > "$package/READ ME.txt"
+          sed 's/$/\r/' "tools/kbm-tester/package/Run the automatic check.bat" > "$package/Run the automatic check.bat"
+          # licences: chiaki-ng's own, and those of every MSYS2 package on this machine
+          mkdir -p "$package/licenses"
+          cp -r "$prefix/share/licenses/." "$package/licenses/"
+          cp LICENSES/AGPL-3.0-only-OpenSSL.txt "$package/licenses/chiaki-ng-AGPL-3.0-only-OpenSSL.txt"
+          printf 'Source of this build:\r\nhttps://github.com/%s\r\ncommit %s\r\n' "$GITHUB_REPOSITORY" "$GITHUB_SHA" > "$package/SOURCE.txt"
           ls "$package"
 
       - name: Automatic checks from the packaged folder, with nothing else to lean on
@@ -166,7 +181,8 @@ jobs:
         timeout-minutes: 5
         continue-on-error: true
         run: |
-          ./tools/kbm-tester/windows-input-test.ps1 -Program "${{ matrix.package }}\chiaki-kbm-tester.exe" -Work (Join-Path $env:RUNNER_TEMP "input-test")
+          ./tools/kbm-tester/windows-input-test.ps1 -Program "${{ matrix.package }}\chiaki-kbm-tester.exe" -Work (Join-Path $env:RUNNER_TEMP "input-test") *>&1 | Tee-Object -FilePath "${{ matrix.package }}\TEST RESULTS.txt"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - name: Upload the tester for Windows
         uses: actions/upload-artifact@v7

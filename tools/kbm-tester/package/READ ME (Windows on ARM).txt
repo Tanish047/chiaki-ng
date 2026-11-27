@@ -1,0 +1,172 @@
+chiaki-ng keyboard and mouse tester for Windows on ARM (64-bit)
+================================================================
+
+This is the test window of the patched chiaki-ng as a program of its own. It needs no PS5,
+no installer and no driver. The only thing it leaves behind is one settings file in your
+user folder. It is for Windows on ARM: Windows 11 in Parallels on an Apple Silicon Mac
+(M1, M2 and later), or a PC with a Snapdragon processor. It does not start on an Intel or
+AMD PC; the other package is for those.
+
+It was built on one of GitHub's Windows on ARM machines, and tried there before it was
+packed: the self-test and the automatic checks passed. A script then tried to play on it
+with real keys, clicks and mouse movement; what came of that on the ARM machine is in
+TEST RESULTS.txt in this folder. The same code, built for Intel and AMD, passed that test
+on a Windows machine. How it behaves inside Parallels is yours to find out. If anything
+below does not happen, tell me what you saw instead.
+
+
+START
+
+1. Unzip the whole folder somewhere, for example the Desktop. Keep the files together.
+2. Double-click chiaki-kbm-tester.exe.
+   Windows may say "Windows protected your PC", because the program is not signed.
+   Choose "More info", then "Run anyway".
+   If it says "Smart App Control blocked an app" instead, there is no "Run anyway": that
+   PC will not start any unsigned program while Smart App Control is on.
+3. Click inside the window. The pointer disappears and a note says
+   "Keyboard and mouse ON. F10 gives the mouse back."
+4. Play. F10 gives the mouse back. So does Alt+Tab.
+
+In Parallels: the virtual machine's configuration has a Mouse setting (Actions, Configure,
+Hardware, Mouse & Keyboard). Its usual value, "Auto-detect for games", is meant to keep the
+mouse inside Windows by itself while a game is running. If the view turns in jumps, stops
+at an edge, or the pointer slips out to the Mac, choose "Optimize for games" there;
+Ctrl+Option then gives the mouse back to the Mac. If Shift, Ctrl or Alt react late as
+buttons, the Keyboard setting on the same page has "Optimize for games" as well.
+
+
+KEYS (the defaults)
+
+  W A S D              move                 Mouse                look and aim
+  Left mouse button    R2 (fire)            Right mouse button   L2 (aim)
+  Left Shift           Cross (jump)         Space                Square
+  R                    Circle               F                    Triangle
+  Q                    R1                   Tab                  L1
+  Left Ctrl            L3 (crouch)          C or middle mouse    R3 (look back)
+  X (hold)             walk slowly, and     V                    touchpad (map)
+                       triggers half way
+  1 2 3 4              touchpad swipe left, right, up, down
+  Esc                  Options (pause)      M                    Create
+  P                    PS button            Arrow keys           D-pad
+  Mouse wheel          D-pad left / right   F5 F6 F7 F8          aim speed and curve
+  F9                   save the aim         F4                   next key set
+  F2                   the settings screen (it gives the mouse back first)
+
+The line "Your keys" at the bottom of the window shows the keys from your settings file.
+
+While the mouse is free (before you click, or after F10) these keys work in the tester:
+
+  S    the settings screen          C    camera view or map view
+  T    the mock console asks for text, to try typing
+  L, K a worse line (see below)
+
+
+WHAT YOU SEE
+
+  Left     The practice range. It moves only by what the mock console received.
+  Right    A controller with the pressed buttons lit and the finger on its touchpad, the
+           numbers the mock console received, the bytes of the last packets, and
+           "SAME AS WHAT CHIAKI-NG SENT".
+  Bottom   The last key, how the mouse is read, whether the Windows key is kept from
+           Windows, the automatic checks, the key set in use, your keys and the place of
+           the settings file.
+
+The range has two views. C changes between them while the mouse is free.
+
+  Camera view   (shown first) From behind the player, as in a third-person game. The right
+                stick goes through the kind of response a console game applies: nothing
+                inside a dead zone, a curve that makes small pushes gentle, a top turning
+                speed, slower turning while L2 aims. The crosshair is the middle of the
+                picture and the targets stand at different heights. This is the view for
+                judging how aiming with the mouse feels. Its numbers are typical ones
+                chosen for this test, not GTA's, so the real game will feel somewhat
+                different.
+  Map view      From above, with the right stick turning at a plain, even rate.
+
+The path is the one a real stream uses, as far as it can go without a console:
+
+  keys and mouse -> controller state -> packets -> mock console -> picture and range
+
+The packets are built by the same library functions chiaki-ng uses for a real PS5. The mock
+console decodes the bytes with a decoder of its own.
+
+
+FOURTEEN THINGS TO CHECK
+
+ 1. Bottom: "Automatic checks: 30 of 30 ... , 30 of 30 arrive correctly at the mock console".
+ 2. Click in the window: the top right says CAPTURED and the pointer disappears.
+ 3. Hold W: the figure walks away from you and the left stick knob goes up. Hold X as
+    well: it walks more slowly.
+ 4. Move the mouse left and right: the view turns, and stops turning the moment the mouse
+    stops. Up and down tilts it. Bottom line: "Mouse movement: from the mouse itself, no
+    pointer acceleration". If it says "basic mode", the part that reads the mouse did not
+    start: tell me.
+ 5. Put the crosshair on an orange target and hold the left mouse button: yellow shots fly,
+    "R2 255" shows, and "Hits" goes up. A shot counts only when the crosshair is on the
+    target, up and down as well. Try slow, careful aiming and fast turns; F5 to F8 change
+    the feel, F9 saves it.
+ 6. Hold X and the left mouse button: "R2 128", half way. Let go of X: "R2 255".
+ 7. Tap 1, 2, 3 and 4: a dot crosses the touchpad of the controller picture and the range
+    says "Touchpad swipe left" (right, up, down).
+ 8. Tap Space, Q, V, Esc and the others once each: each one shows on the controller and does
+    something on the range (V opens the map, Esc pauses, Esc again resumes).
+ 9. Press the Windows key while captured: the Start menu must NOT open, and the bottom line
+    says "System keys: kept from the system". After F10 the Windows key works as always.
+10. "SAME AS WHAT CHIAKI-NG SENT" stays at "yes".
+11. Press F10, then T: a box says the console asks for text. Click the window, type a few
+    letters (they must not move the figure), Backspace, then Enter: the range shows
+    "The console got the text: ...".
+12. Press F2: the pointer comes back and the settings screen opens. On "Keys" choose a key,
+    "Change what it does...", pick another button, Save. Click the window: the key now
+    does the new thing.
+13. In the settings screen: "New key set...", give it a name, change a key or two, Save.
+    While playing, F4 changes between "default" and your set; the note and the bottom
+    line say which one is in use.
+14. Press F10: the pointer comes back. Click again, then press Alt+Tab: the pointer must be
+    free in the other program, and nothing may stay pressed when you come back.
+
+
+A WORSE LINE, AND THE LOG
+
+While the mouse is free (before you click, or after F10), press L or K:
+
+  L    lose 5, 20 or 50 of every 100 packets, then back to none
+  K    deliver packets 30, 80 or 150 thousandths of a second late, then back to none
+
+Capture again and play. The range reacts later, and "SAME AS WHAT CHIAKI-NG SENT" shows the
+longest time the mock console was behind and that it caught up. Nothing may stay pressed.
+
+Every start writes C:\Users\<your name>\ps5_kbm_test_log.txt: each key and click as Windows
+reported it and each change the mock console saw, with times. If anything looks wrong, send
+me that file.
+
+
+THE SETTINGS
+
+The settings screen (S while the mouse is free, or F2) changes everything: keys, key sets
+for different games, aim, triggers, swipes, hotkeys. Save writes the file below. The first
+file, with its comments, is kept next to it with .bak at the end.
+
+The file is C:\Users\<your name>\ps5_kbm_settings.toml. It is created on the first start,
+with a comment on every setting, and can be changed with Notepad as well. The same file is
+used later by the full chiaki-ng. "Run the automatic check.bat" writes both checks for every
+key into kbm-check-result.txt.
+
+
+WHAT THIS DOES NOT TEST
+
+Everything after the packets: the network, its encryption, the real PS5 and the game. And
+the picture and sound side of chiaki-ng, which this small program does not contain.
+Typing is tried here against the mock console only; with a real PS5 it is switched off
+until you switch it on (console_typing), and it has not been tried with one.
+
+KEYBOARD_MOUSE.md in this folder has all of this in full. FIRST_CONNECTION.md is the guide
+for the first connection to a real PS5.
+
+
+WHAT IT IS MADE OF
+
+chiaki-ng with built-in keyboard and mouse play; the exact source is named in SOURCE.txt
+(licence AGPL v3 with the OpenSSL exception, in the "licenses" folder). Qt and the other
+libraries are the MSYS2 project's files, unchanged; their licences are in the "licenses"
+folder too (Qt: LGPL v3).

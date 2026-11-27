@@ -1,0 +1,75 @@
+chiaki-ng keyboard and mouse tester for the Mac (Apple Silicon: M1, M2 and later)
+==================================================================================
+
+This is the test window of chiaki-ng's built-in keyboard and mouse play as a program of its
+own. It needs no PS5 and no driver. The only thing it leaves behind is one settings file in
+your home folder.
+
+It was built on one of GitHub's Macs with Apple's own tools, and the self-test and the
+automatic checks passed there, from the finished app as well. What no build machine can
+try is the Mac-only part you will notice first: reading the mouse, and keeping macOS's own
+shortcuts away while you play. That is the test you are about to do.
+
+
+START
+
+1. Drag "chiaki-kbm-tester" out of this window, to the Desktop or to Applications.
+2. Open it. The app is not signed with an Apple developer ID, so macOS refuses the first
+   time. Open System Settings, Privacy & Security, scroll down, and choose "Open Anyway".
+   If macOS says the app is damaged instead, open Terminal and type
+       xattr -dr com.apple.quarantine
+   then a space, drag the app into the Terminal window, and press Return.
+3. Click inside the window. The pointer disappears and a note says
+   "Keyboard and mouse ON. F10 gives the mouse back."
+4. Play. F10 gives the mouse back (Fn+F10 on a MacBook, unless the F keys are set to work
+   as standard function keys). So does Command+Tab.
+
+
+KEYS (the defaults)
+
+  W A S D              move                 Mouse                look and aim
+  Left mouse button    R2 (fire)            Right mouse button   L2 (aim)
+  Left Shift           Cross (jump)         Space                Square
+  R                    Circle               F                    Triangle
+  Q                    R1                   Tab                  L1
+  Option               L3 (crouch)          C or middle mouse    R3 (look back)
+  X (hold)             walk slowly, and triggers half way
+  1 2 3 4              touchpad swipe left, right, up, down
+  V                    touchpad (map)       Esc                  Options (pause)
+  M                    Create               P                    PS button
+  Arrow keys           D-pad                Mouse wheel          D-pad left / right
+  F5 F6 F7 F8          aim speed and curve  F9                   save the aim
+  F4                   next key set         F2                   the settings screen
+
+While the mouse is free (before you click, or after F10):
+
+  S    the settings screen          C    camera view or map view
+  T    the mock console asks for text, to try typing
+  L, K a worse line: lose packets, or deliver them late
+
+
+LOOK AT THESE FIRST ON A MAC
+
+1. Bottom strip, "Mouse movement". With a mouse it should change to "from the mouse
+   itself, no pointer acceleration" as soon as the mouse moves. With only the trackpad it
+   stays "from the system, with its pointer acceleration".
+2. Move the mouse left and right: the view turns, and stops the moment the mouse stops.
+3. Hold Option: L3 lights up. Control with the arrow keys still belongs to macOS.
+4. Bottom strip, "System keys: kept from the system" means macOS accepted the request to
+   switch its own shortcuts off while you play. It may want chiaki-kbm-tester allowed under
+   System Settings, Privacy & Security, Accessibility for that. With the default keys it
+   does not matter.
+5. Bottom: "Automatic checks: 30 of 30 ... , 30 of 30 arrive correctly at the mock console".
+6. Hold X and the left mouse button: "R2 128". Let go of X: "R2 255".
+7. Tap 1, 2, 3, 4: a dot crosses the touchpad of the controller picture.
+8. F10, then T, click, type a few letters, Return: "The console got the text: ...".
+
+Every start writes ps5_kbm_test_log.txt into your home folder, next to the settings file
+ps5_kbm_settings.toml. If anything looks wrong, send me that file.
+
+
+WHAT IT IS MADE OF
+
+chiaki-ng with built-in keyboard and mouse play (licence AGPL v3 with the OpenSSL
+exception), and Qt from Homebrew, unchanged (LGPL v3). The source is at
+https://github.com/Tanish047/chiaki-ng, branch kbm.

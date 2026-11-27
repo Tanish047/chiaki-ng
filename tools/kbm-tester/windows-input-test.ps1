@@ -33,10 +33,21 @@ public static class KbmInputTest
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out RECT rect);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int how);
+    [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int max);
+    public static int Refused = 0;      // inputs Windows did not take
+    public static string Title(IntPtr window)
+    {
+        System.Text.StringBuilder text = new System.Text.StringBuilder(256);
+        GetWindowText(window, text, 256);
+        return text.ToString();
+    }
 
     static bool Send(INPUT input)
     {
-        return SendInput(1, new INPUT[] { input }, Marshal.SizeOf(typeof(INPUT))) == 1;
+        bool taken = SendInput(1, new INPUT[] { input }, Marshal.SizeOf(typeof(INPUT))) == 1;
+        if (!taken) Refused++;
+        return taken;
     }
     public static bool Key(ushort vk, bool down)
     {
@@ -90,10 +101,21 @@ if ($window -eq [IntPtr]::Zero) {
     exit 1
 }
 Start-Sleep -Milliseconds 1500
+# Windows lets a program bring a window to the front only in some situations. A tap on Alt
+# is the usual way to be allowed to; minimising and restoring is the second try.
+Hold 0x12 40
 [void][KbmInputTest]::ShowWindow($window, 9)
 [void][KbmInputTest]::SetForegroundWindow($window)
 Start-Sleep -Milliseconds 700
-$inFront = [KbmInputTest]::GetForegroundWindow() -eq $window
+if ([KbmInputTest]::GetForegroundWindow() -ne $window) {
+    [void][KbmInputTest]::ShowWindow($window, 6)
+    Start-Sleep -Milliseconds 400
+    [void][KbmInputTest]::ShowWindow($window, 9)
+    [void][KbmInputTest]::SetForegroundWindow($window)
+    Start-Sleep -Milliseconds 700
+}
+$front = [KbmInputTest]::GetForegroundWindow()
+$inFront = $front -eq $window
 
 # click inside the practice range: this captures the mouse and keyboard
 $rect = New-Object KbmInputTest+RECT
@@ -141,6 +163,9 @@ Write-Host "---------------- the tester's own log ----------------"
 Write-Host $text
 Write-Host "------------------------------------------------------"
 
+Write-Host ("INFO  this machine: screen {0} x {1}, session {2}, interactive: {3}" -f [KbmInputTest]::GetSystemMetrics(0), [KbmInputTest]::GetSystemMetrics(1), [System.Diagnostics.Process]::GetCurrentProcess().SessionId, [Environment]::UserInteractive)
+Write-Host ("INFO  tester window at {0}, {1} to {2}, {3}; window in front before the click: '{4}'" -f $rect.Left, $rect.Top, $rect.Right, $rect.Bottom, [KbmInputTest]::Title($front))
+Write-Host ("INFO  inputs Windows did not take: {0}" -f [KbmInputTest]::Refused)
 $failed = 0
 function Check([string]$what, [bool]$ok) {
     if ($ok) { Write-Host "PASS  $what" } else { Write-Host "FAIL  $what"; $script:failed++ }
