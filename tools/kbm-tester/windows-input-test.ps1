@@ -1,0 +1,164 @@
+# Check-only script for the build machines: starts the tester on Windows and plays on it
+# with real input (Windows' own SendInput), then reads the tester's log to see what the mock
+# console received. It is the nearest thing to a person at the keyboard that a build machine
+# can do, and it runs the parts no other test reaches: raw mouse input, the hold on the
+# Windows key, and giving the mouse back.
+#
+#   windows-input-test.ps1 -Program path\chiaki-kbm-tester.exe -Work some\empty\folder
+param(
+    [Parameter(Mandatory = $true)][string]$Program,
+    [Parameter(Mandatory = $true)][string]$Work
+)
+$ErrorActionPreference = 'Stop'
+
+New-Item -ItemType Directory -Force $Work | Out-Null
+$env:CHIAKI_KBM_SETTINGS = Join-Path $Work 'ps5_kbm_settings.toml'
+$log = Join-Path $Work 'ps5_kbm_test_log.txt'
+
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class KbmInputTest
+{
+    [StructLayout(LayoutKind.Sequential)] public struct MOUSEINPUT { public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Sequential)] public struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Explicit)] public struct InputUnion { [FieldOffset(0)] public MOUSEINPUT mi; [FieldOffset(0)] public KEYBDINPUT ki; }
+    [StructLayout(LayoutKind.Sequential)] public struct INPUT { public uint type; public InputUnion u; }
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+    [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint count, INPUT[] inputs, int size);
+    [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint type);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out RECT rect);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int how);
+
+    static bool Send(INPUT input)
+    {
+        return SendInput(1, new INPUT[] { input }, Marshal.SizeOf(typeof(INPUT))) == 1;
+    }
+    public static bool Key(ushort vk, bool down)
+    {
+        INPUT input = new INPUT();
+        input.type = 1;
+        input.u.ki.wVk = vk;
+        input.u.ki.wScan = (ushort)MapVirtualKey(vk, 0);
+        uint flags = down ? 0u : 2u;
+        if (vk == 0x5B || vk == 0x5C) flags |= 1u;   // the Windows keys are extended keys
+        input.u.ki.dwFlags = flags;
+        return Send(input);
+    }
+    public static bool Move(int dx, int dy)
+    {
+        INPUT input = new INPUT();
+        input.type = 0;
+        input.u.mi.dx = dx;
+        input.u.mi.dy = dy;
+        input.u.mi.dwFlags = 1;                      // relative movement
+        return Send(input);
+    }
+    public static bool LeftButton(bool down)
+    {
+        INPUT input = new INPUT();
+        input.type = 0;
+        input.u.mi.dwFlags = down ? 2u : 4u;
+        return Send(input);
+    }
+}
+"@
+
+function Hold([int]$vk, [int]$ms) {
+    [void][KbmInputTest]::Key($vk, $true)
+    Start-Sleep -Milliseconds $ms
+    [void][KbmInputTest]::Key($vk, $false)
+    Start-Sleep -Milliseconds 250
+}
+
+$VK_W = 0x57; $VK_X = 0x58; $VK_1 = 0x31; $VK_F10 = 0x79; $VK_LWIN = 0x5B; $VK_ESCAPE = 0x1B
+
+$process = Start-Process -FilePath (Resolve-Path $Program).Path -PassThru
+$window = [IntPtr]::Zero
+for ($i = 0; $i -lt 60 -and $window -eq [IntPtr]::Zero -and -not $process.HasExited; $i++) {
+    Start-Sleep -Milliseconds 500
+    $process.Refresh()
+    $window = $process.MainWindowHandle
+}
+if ($window -eq [IntPtr]::Zero) {
+    Write-Host "RESULT: the tester's window did not appear. This machine may have no desktop to show one on."
+    if (-not $process.HasExited) { $process.Kill() }
+    exit 1
+}
+Start-Sleep -Milliseconds 1500
+[void][KbmInputTest]::ShowWindow($window, 9)
+[void][KbmInputTest]::SetForegroundWindow($window)
+Start-Sleep -Milliseconds 700
+$inFront = [KbmInputTest]::GetForegroundWindow() -eq $window
+
+# click inside the practice range: this captures the mouse and keyboard
+$rect = New-Object KbmInputTest+RECT
+[void][KbmInputTest]::GetWindowRect($window, [ref]$rect)
+[void][KbmInputTest]::SetCursorPos($rect.Left + 300, $rect.Top + 300)
+Start-Sleep -Milliseconds 300
+[void][KbmInputTest]::LeftButton($true); Start-Sleep -Milliseconds 80; [void][KbmInputTest]::LeftButton($false)
+Start-Sleep -Milliseconds 1500
+
+Hold $VK_W 600                                          # walk: left stick up
+for ($i = 0; $i -lt 60; $i++) { [void][KbmInputTest]::Move(10, 0); Start-Sleep -Milliseconds 10 }   # look right
+Start-Sleep -Milliseconds 400
+[void][KbmInputTest]::LeftButton($true); Start-Sleep -Milliseconds 600; [void][KbmInputTest]::LeftButton($false)   # R2 fully
+Start-Sleep -Milliseconds 300
+[void][KbmInputTest]::Key($VK_X, $true); Start-Sleep -Milliseconds 150
+[void][KbmInputTest]::LeftButton($true); Start-Sleep -Milliseconds 500; [void][KbmInputTest]::LeftButton($false)   # R2 half way
+[void][KbmInputTest]::Key($VK_X, $false); Start-Sleep -Milliseconds 300
+Hold $VK_1 60                                           # touchpad swipe left
+Start-Sleep -Milliseconds 500
+
+# the Windows key while playing: it must not open the Start menu or take the window out of front
+Hold $VK_LWIN 80
+Start-Sleep -Milliseconds 1500
+$stillInFront = [KbmInputTest]::GetForegroundWindow() -eq $window
+Hold $VK_W 500                                          # and play carries on
+Hold $VK_F10 80                                         # give the mouse back
+Start-Sleep -Milliseconds 800
+
+# for comparison, the Windows key with the mouse free: Windows may open the Start menu now
+Hold $VK_LWIN 80
+Start-Sleep -Milliseconds 1500
+$startOpened = [KbmInputTest]::GetForegroundWindow() -ne $window
+if ($startOpened) { Hold $VK_ESCAPE 60 }
+
+[void]$process.CloseMainWindow()
+if (-not $process.WaitForExit(10000)) { $process.Kill() }
+Start-Sleep -Milliseconds 500
+
+if (-not (Test-Path $log)) {
+    Write-Host "RESULT: the tester wrote no log file at $log"
+    exit 1
+}
+$text = Get-Content $log -Raw
+Write-Host "---------------- the tester's own log ----------------"
+Write-Host $text
+Write-Host "------------------------------------------------------"
+
+$failed = 0
+function Check([string]$what, [bool]$ok) {
+    if ($ok) { Write-Host "PASS  $what" } else { Write-Host "FAIL  $what"; $script:failed++ }
+}
+$walks = ([regex]::Matches($text, 'console: left stick \(0, -32767\)')).Count
+$offs = ([regex]::Matches($text, 'Keyboard and mouse OFF')).Count
+Check "the tester's window came to the front" $inFront
+Check "a click captured the mouse and keyboard" ($text -match 'Keyboard and mouse ON')
+Check "the mouse is read from Windows itself (raw input), not in basic mode" ($text -match 'captured\. Mouse movement: read from the operating system')
+Check "W arrived at the mock console as left stick up" ($walks -ge 1)
+Check "mouse movement arrived as right stick to the right" ($text -match 'right stick \([1-9][0-9]*, ')
+Check "the left mouse button arrived as R2 fully pressed" ($text -match 'console: R2 255')
+Check "X with the left mouse button arrived as R2 half pressed" ($text -match 'console: R2 128')
+Check "key 1 arrived as a touchpad swipe from the right" ($text -match 'console: touch [0-9]+ down at 1460, 540')
+Check "the Windows key while playing left the tester in front" $stillInFront
+Check "play carried on after the Windows key (W arrived again)" ($walks -ge 2)
+Check "nothing but F10 gave the mouse back (one OFF note)" ($offs -eq 1)
+Check "no packet was refused" (-not ($text -match 'console refused a packet'))
+Write-Host ("INFO  with the mouse free, the Windows key " + $(if ($startOpened) { "took the front away from the tester, as it should (Start menu)" } else { "did not change the window in front on this machine, so the Windows-key check above proves little here" }))
+Write-Host "RESULT: $failed check(s) failed"
+if ($failed -ne 0) { exit 1 }

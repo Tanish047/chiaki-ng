@@ -2,6 +2,8 @@ name: Build chiaki-ng macOSX arm64
 
 on:
   workflow_dispatch:
+  push:
+    branches: [kbm-full]
 
 permissions:
   contents: read

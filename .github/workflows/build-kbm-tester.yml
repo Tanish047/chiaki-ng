@@ -1,0 +1,177 @@
+name: Build keyboard and mouse tester
+
+# The tester (mock console and practice range) as a program of its own, for macOS and
+# Windows. It is small and quick to build, so it is also the first place where the keyboard
+# and mouse code is compiled with Apple's tools and run on real macOS and Windows machines.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [kbm]
+
+permissions:
+  contents: read
+
+jobs:
+  tester-macos:
+    name: Tester for macOS (Apple Silicon)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Qt, CMake and Ninja
+        run: |
+          brew install qt@6 cmake ninja
+
+      - name: Self-test of the mapping and the settings file
+        run: |
+          c++ -std=c++17 -Wall -Wextra -I gui/include gui/src/kbmcore.cpp test/kbm_selftest.cpp -o kbm_selftest
+          ./kbm_selftest
+
+      - name: Build the tester
+        run: |
+          cmake -S tools/kbm-tester -B build-kbm-tester -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$(brew --prefix)/opt/qt@6"
+          cmake --build build-kbm-tester
+          file build-kbm-tester/chiaki-kbm-tester.app/Contents/MacOS/chiaki-kbm-tester
+
+      - name: Automatic checks, without a screen
+        timeout-minutes: 5
+        run: |
+          export HOME="$RUNNER_TEMP/home-offscreen" && mkdir -p "$HOME"
+          QT_QPA_PLATFORM=offscreen build-kbm-tester/chiaki-kbm-tester.app/Contents/MacOS/chiaki-kbm-tester --kbm-check
+
+      - name: Package the app
+        run: |
+          "$(brew --prefix)/opt/qt@6/bin/macdeployqt" build-kbm-tester/chiaki-kbm-tester.app
+          codesign --force --deep --sign - build-kbm-tester/chiaki-kbm-tester.app
+          codesign --verify --deep --verbose=2 build-kbm-tester/chiaki-kbm-tester.app
+          # nothing in the app may still point into Homebrew: it has to run on a Mac without it
+          if otool -L build-kbm-tester/chiaki-kbm-tester.app/Contents/MacOS/chiaki-kbm-tester | grep -E '/opt/homebrew|/usr/local'; then
+            echo "the program still needs files from Homebrew"; exit 1
+          fi
+          hdiutil create -volname "chiaki-ng keyboard and mouse tester" -srcfolder build-kbm-tester/chiaki-kbm-tester.app chiaki-kbm-tester-macos-arm64.dmg
+
+      - name: Automatic checks from the packaged app, on the Mac's own screen system
+        timeout-minutes: 5
+        continue-on-error: true
+        run: |
+          export HOME="$RUNNER_TEMP/home-cocoa" && mkdir -p "$HOME"
+          build-kbm-tester/chiaki-kbm-tester.app/Contents/MacOS/chiaki-kbm-tester --kbm-check
+
+      - name: Upload the tester for macOS
+        uses: actions/upload-artifact@v7
+        with:
+          name: chiaki-kbm-tester-macos-arm64
+          path: chiaki-kbm-tester-macos-arm64.dmg
+          if-no-files-found: error
+          retention-days: 30
+
+  tester-windows:
+    name: Tester for Windows (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Intel and AMD
+            os: windows-latest
+            msystem: mingw64
+            prefix: /mingw64
+            package: chiaki-ng-kbm-tester-win64
+            extra: ""
+          - label: ARM
+            os: windows-11-arm
+            msystem: clangarm64
+            prefix: /clangarm64
+            package: chiaki-ng-kbm-tester-winarm64
+            extra: "compiler-rt:p"
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Disable autocrlf
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@v7
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msystem }}
+          update: true
+          install: git diffutils
+          pacboy: >-
+            cc:p
+            cmake:p
+            ninja:p
+            qt6-base:p
+            ${{ matrix.extra }}
+
+      - name: Self-test of the mapping and the settings file
+        run: |
+          c++ -std=c++17 -Wall -Wextra -I gui/include gui/src/kbmcore.cpp test/kbm_selftest.cpp -o kbm_selftest.exe
+          ./kbm_selftest.exe
+
+      - name: Build the tester
+        run: |
+          cmake -S tools/kbm-tester -B build-kbm-tester -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-kbm-tester
+
+      - name: Package the tester
+        run: |
+          package="${{ matrix.package }}"
+          prefix="${{ matrix.prefix }}"
+          mkdir -p "$package"
+          cp build-kbm-tester/chiaki-kbm-tester.exe "$package/"
+          export PATH="$prefix/share/qt6/bin:$PATH"
+          windeployqt6.exe --no-translations "$package/chiaki-kbm-tester.exe"
+          objdump_cmd=""
+          for candidate in llvm-objdump objdump; do
+            if command -v "$candidate" >/dev/null; then objdump_cmd="$candidate"; break; fi
+          done
+          if [ -z "$objdump_cmd" ]; then echo "neither llvm-objdump nor objdump found"; exit 1; fi
+          # the files Qt itself needs from MSYS2, until nothing new turns up
+          for round in 1 2 3 4 5 6 7 8; do
+            find "$package" \( -name '*.exe' -o -name '*.dll' \) | while read -r file; do
+              "$objdump_cmd" -p "$file" | awk '/DLL Name:/ { sub(/\r$/, "", $3); print $3 }'
+            done | sort -u | while read -r name; do
+              if [ -f "$prefix/bin/$name" ] && [ ! -f "$package/$name" ]; then
+                cp "$prefix/bin/$name" "$package/"
+              fi
+            done
+          done
+          cp KEYBOARD_MOUSE.md FIRST_CONNECTION.md "$package/"
+          ls "$package"
+
+      - name: Automatic checks from the packaged folder, with nothing else to lean on
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          # only Windows' own folders on the path: the package has to bring everything else
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $work = Join-Path $env:RUNNER_TEMP "check"
+          New-Item -ItemType Directory -Force $work | Out-Null
+          $env:CHIAKI_KBM_SETTINGS = Join-Path $work "ps5_kbm_settings.toml"
+          $program = (Resolve-Path "${{ matrix.package }}\chiaki-kbm-tester.exe").Path
+          $p = Start-Process -FilePath $program -ArgumentList "--kbm-check" -Wait -PassThru -RedirectStandardOutput "$work\out.txt" -RedirectStandardError "$work\err.txt"
+          Get-Content "$work\out.txt"
+          Get-Content "$work\err.txt"
+          Write-Host "exit code $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { exit 1 }
+
+      - name: Real keys, clicks and mouse movement through Windows
+        shell: pwsh
+        timeout-minutes: 5
+        continue-on-error: true
+        run: |
+          ./tools/kbm-tester/windows-input-test.ps1 -Program "${{ matrix.package }}\chiaki-kbm-tester.exe" -Work (Join-Path $env:RUNNER_TEMP "input-test")
+
+      - name: Upload the tester for Windows
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.package }}
+          path: ${{ matrix.package }}
+          if-no-files-found: error
+          retention-days: 30

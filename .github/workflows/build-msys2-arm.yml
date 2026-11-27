@@ -2,6 +2,8 @@ name: Build chiaki-ng msys2 arm64 Windows
 
 on:
   workflow_dispatch:
+  push:
+    branches: [kbm-full]
 
 permissions:
   contents: read
