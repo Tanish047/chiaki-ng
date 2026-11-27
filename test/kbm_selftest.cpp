@@ -190,6 +190,19 @@ static void TestAim()
 	aim3.Feed(4, 0);
 	CHECK(aim3.Update(0.004).first > 0, "aim resumes immediately after a stop");
 
+	// a late step, with the program held up while the mouse kept moving, is not a stop
+	MouseAim late(TestSettings(1000, 1.0, 0.0, 12, 16, 1).mouse);
+	for(int i = 0; i < 10; i++)
+	{
+		late.Feed(2, 0);
+		late.Update(0.004);
+	}
+	CHECK(late.Update(0.030).first > 0, "one late step with nothing in it does not centre the stick");
+	late.Feed(15, 0); // what the mouse did in the meantime is read now
+	CHECK(late.Update(0.004).first > 0, "and the aim carries on when the waiting movement is read");
+	late.Update(0.030);
+	CHECK(late.Update(0.030).first == 0.0, "two steps in a row with nothing in them do centre it");
+
 	MouseAim inv(TestSettings(1000, 1.0, 0.0, 0, 16, 1, true).mouse);
 	inv.Feed(0, -2);
 	CHECK(inv.Update(0.004).second < 0, "invert_y flips vertical");

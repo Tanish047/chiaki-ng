@@ -1290,7 +1290,11 @@ std::pair<double, double> MouseAim::Update(double dt_s)
 		idle_s = 0.0;
 	else
 	{
-		idle_s += dt;
+		// One late step does not mean the mouse stopped: when the program was held up (a slow
+		// frame, a busy machine), the movement of that time is still waiting to be read, and
+		// timers are served before input. So a single step counts for at most half the stop
+		// time: it takes two steps in a row with nothing in them to centre the stick.
+		idle_s += std::min(dt, s.stop_ms / 2000.0);
 		if(idle_s >= s.stop_ms / 1000.0)
 		{
 			vx = vy = 0.0;
