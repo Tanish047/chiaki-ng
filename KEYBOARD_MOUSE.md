@@ -149,8 +149,9 @@ Click the window, then play: W A S D move, the mouse turns and aims, the left mo
 fires at the orange targets, and every other button and every swipe does something you can
 see (jump, weapon, map, pause and so on). On the right are the controller with the pressed
 buttons lit and the finger on its touchpad, the values the mock console received, whether
-everything arrived the same as it was sent, and the bytes of the last packets. The practice
-range looks at the controller once per frame, like a game.
+everything arrived the same as it was sent, and the bytes of the last packets (a window too
+low for the whole column leaves its last blocks out; make it taller). The practice range
+looks at the controller once per frame, like a game.
 
 Two blocks on the right are for judging play:
 
@@ -262,7 +263,9 @@ interrupt the game) and put back afterwards.
   mouse is captured and puts your own level back when it is released
   (`touchpad_with_keys`, on by default), when these hold: Windows 11 version 24H2 or later,
   a Precision Touchpad, and no mouse attached. With a mouse attached nothing is changed,
-  because the mouse is what is played with and the protection is wanted. Should chiaki-ng
+  because the mouse is what is played with and the protection is wanted then: a palm that
+  brushes the touchpad must not fire a shot. To play on the touchpad, unplug the mouse.
+  Should chiaki-ng
   end without warning while playing, your level goes back the next time it starts. On
   older Windows, set "Most sensitive" yourself for play, or use a mouse. The tester's
   bottom strip says what was found and done.

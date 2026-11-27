@@ -196,7 +196,11 @@ void TouchpadKeysBegin()
 	if(have_note && p.sensitivityLevel == KBM_TOUCHPAD_MOST_SENSITIVE)
 		own = noted;
 
-	const bool in_use = (p.about & KBM_TOUCHPAD_PRESENT) && (p.about & KBM_TOUCHPAD_ACTIVE) && !(p.about & KBM_TOUCHPAD_EXTERNAL_MOUSE);
+	// With a mouse attached the mouse is taken to be what is played with: a palm that brushes
+	// the touchpad while keys are held must not fire or turn the view, so nothing is changed.
+	const bool working = (p.about & KBM_TOUCHPAD_PRESENT) && (p.about & KBM_TOUCHPAD_ACTIVE);
+	const bool with_mouse = working && (p.about & KBM_TOUCHPAD_EXTERNAL_MOUSE);
+	const bool in_use = working && !with_mouse;
 	if(!in_use || !g_touchpad_allow || own == KBM_TOUCHPAD_MOST_SENSITIVE)
 	{
 		// nothing to change. A level left changed by an earlier run goes back now.
@@ -206,8 +210,9 @@ void TouchpadKeysBegin()
 				TouchpadSetLevel(own);
 			TouchpadNoteDelete();
 		}
-		g_touchpad_state = !in_use ? KBM_TOUCHPAD_NONE
-			: own == KBM_TOUCHPAD_MOST_SENSITIVE ? KBM_TOUCHPAD_FREE : KBM_TOUCHPAD_HELD_BACK;
+		g_touchpad_state = !working ? KBM_TOUCHPAD_NONE
+			: own == KBM_TOUCHPAD_MOST_SENSITIVE ? KBM_TOUCHPAD_FREE
+			: with_mouse ? KBM_TOUCHPAD_WITH_MOUSE : KBM_TOUCHPAD_HELD_BACK;
 		return;
 	}
 

@@ -619,9 +619,33 @@ class KbmTestWindow : public QWidget
 					return QStringLiteral("Touchpad: its taps come through while keys are held.");
 				case KBM_TOUCHPAD_HELD_BACK:
 					return QStringLiteral("Touchpad: Windows ignores its taps for a moment after each key press, so a shot may not fire while you walk. Set Touchpad sensitivity to \"Most sensitive\" in Windows' settings, or use a mouse.");
+				case KBM_TOUCHPAD_WITH_MOUSE:
+					return QStringLiteral("Touchpad: a mouse is attached, so the touchpad is left as Windows has it: its taps are ignored for a moment after each key press. To play on the touchpad, unplug the mouse.");
 				default:
 					return QString();
 			}
+		}
+
+		// A window too small for the whole right-hand column shows whole blocks only, the
+		// first ones first, so that no heading is left standing with nothing under it.
+		// ends: where each block ends in text.
+		QString WholeBlocks(const QString &text, const QList<int> &ends) const
+		{
+			const QWidget *column = live->parentWidget();
+			if(ends.isEmpty() || !column || !live->isVisible() || column->height() <= live->y())
+				return text;
+			const int room = column->height() - live->y();
+			const int width = qMax(100, live->width());
+			const QFontMetrics metrics(live->font());
+			for(int i = ends.size(); i-- > 1;)
+			{
+				QString part = text.left(ends[i]);
+				while(part.endsWith(QLatin1Char('\n')))
+					part.chop(1);
+				if(metrics.boundingRect(QRect(0, 0, width, 100000), int(Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap), part).height() <= room)
+					return part;
+			}
+			return text.left(ends[0]);
 		}
 
 		// clicks, mouse movement and keys must reach the window itself, not its parts
@@ -841,6 +865,8 @@ class KbmTestWindow : public QWidget
 			const kbm::ConsoleState &got = console.State();
 			QString text;
 			QTextStream out(&text);
+			QList<int> block_ends; // where each block of this column ends, for WholeBlocks
+			const auto block_done = [&]() { out.flush(); block_ends.append(int(text.size())); };
 			out << "RECEIVED BY THE MOCK CONSOLE\n";
 			out << "  " << DescribeConsoleState(got) << "\n";
 			out << QStringLiteral("  left stick   x %1   y %2\n").arg(int(got.left_x), 6).arg(int(got.left_y), 6);
@@ -848,6 +874,7 @@ class KbmTestWindow : public QWidget
 			out << QStringLiteral("  L2 %1   R2 %2   (0 to 255)\n").arg(int(got.l2), 3).arg(int(got.r2), 3);
 
 			// every key and button that is down at this moment, and what they make together
+			block_done();
 			out << "\nHELD NOW, ALL AT ONCE\n";
 			const QStringList held = kbm->HeldInputs();
 			if(!kbm->IsCaptured() || held.isEmpty())
@@ -859,6 +886,7 @@ class KbmTestWindow : public QWidget
 				out << "  chiaki-ng sends: " << (sends.empty() ? QStringLiteral("nothing pressed") : QString::fromStdString(sends)) << "\n";
 			}
 
+			block_done();
 			out << "\nLATENCY, KEY TO MOCK CONSOLE\n";
 			if(latency.Count() == 0)
 				out << "  press a key or a button\n";
@@ -878,6 +906,7 @@ class KbmTestWindow : public QWidget
 				? "  (the worse test line is in these numbers)\n"
 				: "  (this PC's part only: no network, PS5 or picture)\n");
 
+			block_done();
 			out << "\nSAME AS WHAT CHIAKI-NG SENT\n";
 			if(states_different)
 				out << "  " << QStringLiteral("NO: %1 of %2 states arrived different").arg(states_different).arg(states_sent) << "\n";
@@ -891,6 +920,7 @@ class KbmTestWindow : public QWidget
 				out << "  refused: " << last_refusal << "\n";
 			out << QStringLiteral("  test line: %1 % lost, %2 ms delay, dropped %3\n").arg(line.loss_percent).arg(line.delay_ms).arg(line.dropped);
 			// newest first, so that the latest one shows however little room the window leaves
+			block_done();
 			out << "\nLAST CHANGES AT THE CONSOLE (newest first)\n";
 			const std::deque<std::string> &recent = console.RecentEvents();
 			const size_t first = recent.size() > 3 ? recent.size() - 3 : 0;
@@ -898,15 +928,19 @@ class KbmTestWindow : public QWidget
 				out << "  -\n";
 			for(size_t i = recent.size(); i-- > first;)
 				out << "  " << QString::fromStdString(recent[i]) << "\n";
-			// the packet counts and bytes come last: a small window cuts off the end of this column
+			// the packet counts and then the bytes come last: a small window leaves the last blocks out
+			block_done();
 			out << "\nPACKETS\n";
 			out << "  stick " << console.state_packets << "   button " << console.history_packets
 				<< "   changes " << console.events_applied << "\n";
 			out << "  repeats " << console.repeats_ignored
 				<< "   refused " << console.bad_packets << "   lost " << console.events_lost << "\n";
-			out << "  last stick packet:\n" << Hex(console.LastStatePayload(), 14, QStringLiteral("    ")) << "\n";
-			out << "  last button packet:\n" << Hex(console.LastHistoryPayload(), 14, QStringLiteral("    ")) << "\n";
-			live->setText(text);
+			block_done();
+			out << "\nLAST PACKETS, BYTE BY BYTE\n";
+			out << "  stick packet:\n" << Hex(console.LastStatePayload(), 14, QStringLiteral("    ")) << "\n";
+			out << "  button packet:\n" << Hex(console.LastHistoryPayload(), 14, QStringLiteral("    ")) << "\n";
+			block_done();
+			live->setText(WholeBlocks(text, block_ends));
 
 			// the strip along the bottom: what the keyboard and mouse side is doing, and the checks
 			QString rep;

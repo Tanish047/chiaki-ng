@@ -115,6 +115,22 @@ public static class KbmLive
             while (watch.Elapsed.TotalMilliseconds < until) System.Threading.Thread.SpinWait(50);
         }
     }
+    // The same, with the left button pressed part of the way through and let go later, and no
+    // pause in the movement around the press: the mouse is moving at the moment of the click.
+    public static void SweepWithButton(int dx, int dy, int before, int held, int after, double everyMs)
+    {
+        System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
+        int steps = before + held + after;
+        for (int i = 0; i < steps; i++)
+        {
+            if (i == before) LeftButton(true);
+            if (i == before + held) LeftButton(false);
+            Move(dx, dy);
+            double until = (i + 1) * everyMs;
+            while (watch.Elapsed.TotalMilliseconds < until) System.Threading.Thread.SpinWait(50);
+        }
+        if (after == 0) LeftButton(false);
+    }
     public static bool LeftButton(bool down)
     {
         INPUT input = new INPUT();
@@ -264,10 +280,8 @@ try {
 
         # everything together, as a game is played: walk, look and fire held at the same moment
         [void][KbmLive]::Key($VK_W, $true); Start-Sleep -Milliseconds 400
-        [KbmLive]::Sweep(3, 0, 150, 2)                          # 0.3 s of steady mouse movement
-        [void][KbmLive]::LeftButton($true)
-        [KbmLive]::Sweep(-3, 0, 250, 2)
-        [void][KbmLive]::LeftButton($false); Start-Sleep -Milliseconds 150
+        [KbmLive]::SweepWithButton(3, 0, 150, 250, 50, 2)       # 0.9 s of steady mouse movement, the button held for the middle 0.5 s
+        Start-Sleep -Milliseconds 150
         Click 120; Start-Sleep -Milliseconds 150; Click 120               # two more shots, still walking
         Start-Sleep -Milliseconds 200
         [void][KbmLive]::Key($VK_W, $false); Start-Sleep -Milliseconds 500

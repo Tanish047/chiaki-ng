@@ -67,10 +67,12 @@ void kbm_system_keys_unblock(void);
 enum KbmTouchpadKeys
 {
 	KBM_TOUCHPAD_NOT_KNOWN = 0, // this system cannot say (or capture has not begun)
-	KBM_TOUCHPAD_NONE,          // no touchpad in use: none, switched off, or a mouse is attached
+	KBM_TOUCHPAD_NONE,          // no touchpad in use: none, or switched off
 	KBM_TOUCHPAD_FREE,          // a touchpad, and nothing was being held back
 	KBM_TOUCHPAD_FREED,         // a touchpad; holding back is switched off until capture ends
-	KBM_TOUCHPAD_HELD_BACK      // a touchpad; Windows holds its taps back after key presses
+	KBM_TOUCHPAD_HELD_BACK,     // a touchpad; Windows holds its taps back after key presses
+	KBM_TOUCHPAD_WITH_MOUSE     // a touchpad and a mouse: the mouse is taken to be what is played
+	                            // with, so Windows' holding back is left as the person set it
 };
 void kbm_touchpad_keys_set(bool allow);
 /// What the last kbm_mouse_capture_begin found or did.

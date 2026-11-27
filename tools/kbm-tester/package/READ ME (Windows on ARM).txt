@@ -67,8 +67,9 @@ WHAT YOU SEE
   Right    A controller with the pressed buttons lit and the finger on its touchpad, the
            numbers the mock console received, "HELD NOW, ALL AT ONCE" (every key and
            button that is down and what they make together), "LATENCY" (how long each
-           press took to reach the mock console), "SAME AS WHAT CHIAKI-NG SENT", and
-           the bytes of the last packets.
+           press took to reach the mock console), "SAME AS WHAT CHIAKI-NG SENT", the
+           last changes, and the packets with their bytes. A window too low for all of
+           it leaves the last blocks out: make the window taller to see them.
   Bottom   The last key, how the mouse is read, whether the Windows key is kept from
            Windows, the automatic checks, the key set in use, your keys and the place of
            the settings file.
@@ -150,7 +151,8 @@ window then says: "Touchpad: its taps come through while keys are held."
 
 If it says instead that Windows ignores the taps, do it by hand for play: Settings,
 Bluetooth & devices, Touchpad, Taps, "Touchpad sensitivity" = "Most sensitive". Or attach
-a mouse. With a mouse attached the tester changes nothing.
+a mouse. With a mouse attached the tester changes nothing and says so in the same place:
+the mouse is taken to be what you play with. To try the touchpad, unplug the mouse.
 
 
 A WORSE LINE, AND THE LOG
