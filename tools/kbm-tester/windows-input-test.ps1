@@ -34,6 +34,7 @@ public static class KbmInputTest
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int how);
     [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int max);
     public static int Refused = 0;      // inputs Windows did not take
     public static string Title(IntPtr window)
@@ -101,6 +102,13 @@ if ($window -eq [IntPtr]::Zero) {
     exit 1
 }
 Start-Sleep -Milliseconds 1500
+# A build machine can have a window of its own sitting in front (one of them shows a
+# "Microsoft account" window). Whatever is there is noted, everything is minimised, and the
+# tester is kept above other windows for the length of this test.
+$inTheWay = [KbmInputTest]::Title([KbmInputTest]::GetForegroundWindow())
+try { (New-Object -ComObject Shell.Application).MinimizeAll() } catch { }
+Start-Sleep -Milliseconds 800
+[void][KbmInputTest]::SetWindowPos($window, [IntPtr](-1), 0, 0, 0, 0, 0x3)
 # Windows lets a program bring a window to the front only in some situations. A tap on Alt
 # is the usual way to be allowed to; minimising and restoring is the second try.
 Hold 0x12 40
@@ -164,7 +172,7 @@ Write-Host $text
 Write-Host "------------------------------------------------------"
 
 Write-Host ("INFO  this machine: screen {0} x {1}, session {2}, interactive: {3}" -f [KbmInputTest]::GetSystemMetrics(0), [KbmInputTest]::GetSystemMetrics(1), [System.Diagnostics.Process]::GetCurrentProcess().SessionId, [Environment]::UserInteractive)
-Write-Host ("INFO  tester window at {0}, {1} to {2}, {3}; window in front before the click: '{4}'" -f $rect.Left, $rect.Top, $rect.Right, $rect.Bottom, [KbmInputTest]::Title($front))
+Write-Host ("INFO  tester window at {0}, {1} to {2}, {3}; in front when the test began: '{4}'; in front before the click: '{5}'" -f $rect.Left, $rect.Top, $rect.Right, $rect.Bottom, $inTheWay, [KbmInputTest]::Title($front))
 Write-Host ("INFO  inputs Windows did not take: {0}" -f [KbmInputTest]::Refused)
 $failed = 0
 function Check([string]$what, [bool]$ok) {
@@ -187,3 +195,4 @@ Check "no packet was refused" (-not ($text -match 'console refused a packet'))
 Write-Host ("INFO  with the mouse free, the Windows key " + $(if ($startOpened) { "took the front away from the tester, as it should (Start menu)" } else { "did not change the window in front on this machine, so the Windows-key check above proves little here" }))
 Write-Host "RESULT: $failed check(s) failed"
 if ($failed -ne 0) { exit 1 }
+exit 0
