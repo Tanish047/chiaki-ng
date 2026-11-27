@@ -1,0 +1,303 @@
+name: Check the built apps on clean machines
+
+# Takes what the build recipes made and tries it on machines that had no part in building
+# it: the Mac disk images, the Windows installers and the Windows folders.
+#   - the full apps come from chiaki-ng's own recipes, for the commit at the head of kbm-full
+#   - the Mac tester comes from the tester recipe, for the commit at the head of kbm
+# Nothing is built here. Started by a push to the branch kbm-check.
+on:
+  push:
+    branches: [kbm-check]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  mac:
+    name: Mac app and tester (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15, macos-26]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: This Mac
+        run: |
+          sw_vers
+          uname -m
+
+      - name: Fetch the disk images
+        shell: pwsh
+        run: |
+          ./tools/kbm-tester/fetch-build.ps1 -Branch kbm-full -Workflow build-macos-arm.yml -Artifacts chiaki-ng-macos_arm64-Release -Out pkg
+          ./tools/kbm-tester/fetch-build.ps1 -Branch kbm -Workflow build-kbm-tester.yml -Artifacts chiaki-kbm-tester-macos-arm64 -Out pkg-tester
+
+      - name: Open the disk images and copy the apps out, as dragging them to Applications does
+        run: |
+          mkdir -p "$RUNNER_TEMP/Applications" "$RUNNER_TEMP/dmg-app" "$RUNNER_TEMP/dmg-tester"
+          hdiutil attach pkg/chiaki-ng-macos_arm64-Release/chiaki-ng.dmg -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg-app"
+          ls -la "$RUNNER_TEMP/dmg-app"
+          if [ -d "$RUNNER_TEMP/dmg-app/chiaki-ng.app" ]; then
+            ditto "$RUNNER_TEMP/dmg-app/chiaki-ng.app" "$RUNNER_TEMP/Applications/chiaki-ng.app"
+          else
+            echo "NOTE: this disk image holds the inside of the app, not the app as one item to drag."
+            ditto "$RUNNER_TEMP/dmg-app" "$RUNNER_TEMP/Applications/chiaki-ng.app"
+          fi
+          hdiutil detach "$RUNNER_TEMP/dmg-app"
+          tester_dmg="$(ls pkg-tester/chiaki-kbm-tester-macos-arm64/*.dmg | head -1)"
+          hdiutil attach "$tester_dmg" -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg-tester"
+          ls -la "$RUNNER_TEMP/dmg-tester"
+          ditto "$RUNNER_TEMP/dmg-tester/chiaki-kbm-tester.app" "$RUNNER_TEMP/Applications/chiaki-kbm-tester.app"
+          hdiutil detach "$RUNNER_TEMP/dmg-tester"
+          ls "$RUNNER_TEMP/Applications"
+
+      - name: What the apps ask of the Mac
+        run: |
+          for app in "$RUNNER_TEMP/Applications/chiaki-ng.app" "$RUNNER_TEMP/Applications/chiaki-kbm-tester.app"; do
+            echo "=== $(basename "$app")"
+            main="$(ls "$app/Contents/MacOS" | grep -v '\.dylib$' | head -1)"
+            echo "processor type: $(lipo -archs "$app/Contents/MacOS/$main")"
+            if codesign --verify --deep --verbose=1 "$app"; then
+              echo "signature: holds together (made without an Apple developer ID)"
+            else
+              echo "signature: codesign reported the lines above"
+            fi
+            echo "Gatekeeper's answer (an app without an Apple developer ID is turned down here; that is the Open Anyway step):"
+            spctl --assess --type execute -vv "$app" 2>&1 || true
+            echo "lowest macOS each program file asks for, the five highest:"
+            find "$app" -type f | while IFS= read -r f; do
+              v="$(vtool -show-build "$f" 2>/dev/null | awk '/minos/ {print $2; exit}')"
+              if [ -n "$v" ]; then echo "$v ${f#$app/}"; fi
+            done | sort -t. -k1,1n -k2,2n | tail -5
+          done
+
+      - name: Tester from its disk image - automatic keyboard and mouse check
+        timeout-minutes: 5
+        run: |
+          export HOME="$RUNNER_TEMP/home-tester" && mkdir -p "$HOME"
+          "$RUNNER_TEMP/Applications/chiaki-kbm-tester.app/Contents/MacOS/chiaki-kbm-tester" --kbm-check
+
+      - name: Full app from its disk image - automatic keyboard and mouse check
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: |
+          export HOME="$RUNNER_TEMP/home-app-check" && mkdir -p "$HOME"
+          "$RUNNER_TEMP/Applications/chiaki-ng.app/Contents/MacOS/chiaki" --kbm-check
+
+      - name: Full app - started as a user would, for half a minute (for information)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          "$RUNNER_TEMP/Applications/chiaki-ng.app/Contents/MacOS/chiaki" > "$RUNNER_TEMP/app-output.txt" 2>&1 &
+          pid=$!
+          sleep 30
+          if kill -0 "$pid" 2>/dev/null; then
+            echo "RESULT: the app was still running after 30 seconds."
+            if screencapture -x "$RUNNER_TEMP/mac-app-screen.png"; then echo "screen picture taken"; else echo "no screen picture"; fi
+            kill "$pid" || true
+          else
+            code=0
+            wait "$pid" || code=$?
+            echo "RESULT: the app ended by itself with code $code."
+          fi
+          echo "--- what the app wrote (first 80 lines) ---"
+          head -80 "$RUNNER_TEMP/app-output.txt" || true
+
+      - name: Keep the screen picture
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: mac-app-screen-${{ matrix.os }}
+          path: ${{ runner.temp }}/mac-app-screen.png
+          if-no-files-found: ignore
+          retention-days: 7
+
+  windows:
+    name: Windows apps (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Intel and AMD
+            os: windows-latest
+            workflow: build-msys2.yml
+            artifact: chiaki-ng-win_x64-MSYS2-Release
+            msystem: mingw64
+          - label: ARM
+            os: windows-11-arm
+            workflow: build-msys2-arm.yml
+            artifact: chiaki-ng-win_arm64-MSYS2-Release
+            msystem: clangarm64
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Disable autocrlf
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@v7
+
+      - name: This machine
+        id: machine
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "$($os.Caption), version $($os.Version), processor type $env:PROCESSOR_ARCHITECTURE"
+          $have = Test-Path "$env:SystemRoot\System32\vulkan-1.dll"
+          Write-Host "vulkan-1.dll from a graphics driver in System32: $have"
+          "vulkan=$have" >> $env:GITHUB_OUTPUT
+
+      - name: Fetch the folder version and the installer
+        run: |
+          ./tools/kbm-tester/fetch-build.ps1 -Branch kbm-full -Workflow ${{ matrix.workflow }} -Artifacts "${{ matrix.artifact }}-portable.zip","${{ matrix.artifact }}-installer.exe" -Out pkg
+
+      - name: A Vulkan loader, for a machine whose graphics driver brought none
+        id: msys
+        if: steps.machine.outputs.vulkan == 'False'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msystem }}
+          update: true
+          pacboy: vulkan-loader:p
+
+      - name: Unpack the folder version
+        run: |
+          $zip = (Get-ChildItem "pkg\${{ matrix.artifact }}-portable.zip" -Filter *.zip | Select-Object -First 1).FullName
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\portable" | Out-Null
+          & "$env:SystemRoot\System32\tar.exe" -xf $zip -C "$env:RUNNER_TEMP\portable"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $folder = "$env:RUNNER_TEMP\portable\chiaki-ng-Win"
+          Write-Host ("{0} files in the folder version" -f (Get-ChildItem -Recurse -File $folder).Count)
+          Write-Host "Text files and folders at its top:"
+          Get-ChildItem $folder -Filter *.txt | ForEach-Object { "   " + $_.Name }
+          Get-ChildItem $folder -Directory | ForEach-Object { "   " + $_.Name + "\" }
+
+      - name: Folder version - what happens on a machine with no Vulkan loader (for information)
+        if: steps.machine.outputs.vulkan == 'False'
+        timeout-minutes: 5
+        run: |
+          ./tools/kbm-tester/run-check.ps1 -Program "$env:RUNNER_TEMP\portable\chiaki-ng-Win\chiaki.exe" -MayFail
+
+      - name: Folder version - automatic keyboard and mouse check
+        timeout-minutes: 5
+        run: |
+          $folder = "$env:RUNNER_TEMP\portable\chiaki-ng-Win"
+          if ('${{ steps.machine.outputs.vulkan }}' -eq 'False') {
+            $own = "$folder\if vulkan-1.dll is missing\vulkan-1.dll"
+            $spare = if (Test-Path $own) { $own } else { '${{ steps.msys.outputs.msys2-location }}\${{ matrix.msystem }}\bin\vulkan-1.dll' }
+            Write-Host "This machine has no graphics driver with Vulkan: putting the loader from $spare next to chiaki.exe"
+            Copy-Item $spare $folder
+          }
+          ./tools/kbm-tester/run-check.ps1 -Program "$folder\chiaki.exe"
+
+      - name: Installer - a normal install, without questions
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: |
+          $setup = (Get-ChildItem "pkg\${{ matrix.artifact }}-installer.exe" -Filter *.exe | Select-Object -First 1).FullName
+          $log = "$env:RUNNER_TEMP\install-log.txt"
+          $p = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -Wait -PassThru
+          Write-Host "installer exit code $($p.ExitCode)"
+          $dir = "$env:ProgramFiles\chiaki-ng"
+          if ($p.ExitCode -ne 0 -or -not (Test-Path "$dir\chiaki.exe")) {
+            Write-Host "chiaki.exe did not arrive in $dir"
+            if (Test-Path $log) { Get-Content $log -Tail 60 }
+            exit 1
+          }
+          Write-Host ("{0} files installed into {1}" -f (Get-ChildItem -Recurse -File $dir).Count, $dir)
+
+      - name: Installer - Start menu entries
+        if: ${{ !cancelled() }}
+        run: |
+          $menu = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\chiaki-ng"
+          $shell = New-Object -ComObject WScript.Shell
+          $found = @{}
+          Get-ChildItem $menu -Filter *.lnk | ForEach-Object {
+            $link = $shell.CreateShortcut($_.FullName)
+            $found[$_.BaseName] = $link
+            Write-Host ("{0}  ->  {1} {2}" -f $_.BaseName, $link.TargetPath, $link.Arguments)
+          }
+          $want = [ordered]@{
+            'chiaki-ng' = ''
+            'chiaki-ng (OpenGL)' = '--opengl'
+            'Keyboard and mouse test' = '--kbm-test'
+            'Keyboard and mouse settings' = '--kbm-settings'
+            'Keyboard and mouse guide' = ''
+            'First connection guide' = ''
+          }
+          $bad = 0
+          foreach ($name in $want.Keys) {
+            if (-not $found.ContainsKey($name)) { Write-Host "FAIL  no Start menu entry '$name'"; $bad++ }
+            elseif ($found[$name].Arguments -ne $want[$name]) { Write-Host "FAIL  '$name' starts with '$($found[$name].Arguments)'"; $bad++ }
+            elseif (-not (Test-Path $found[$name].TargetPath)) { Write-Host "FAIL  '$name' points at a file that is not there"; $bad++ }
+            else { Write-Host "PASS  Start menu entry '$name'" }
+          }
+          if ($bad -ne 0) { exit 1 }
+
+      - name: Installed app - automatic keyboard and mouse check
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: |
+          $dir = "$env:ProgramFiles\chiaki-ng"
+          if ('${{ steps.machine.outputs.vulkan }}' -eq 'False') {
+            $own = "$dir\if vulkan-1.dll is missing\vulkan-1.dll"
+            $spare = if (Test-Path $own) { $own } else { '${{ steps.msys.outputs.msys2-location }}\${{ matrix.msystem }}\bin\vulkan-1.dll' }
+            Write-Host "This machine has no graphics driver with Vulkan: putting the loader from $spare next to chiaki.exe"
+            Copy-Item $spare $dir
+          }
+          ./tools/kbm-tester/run-check.ps1 -Program "$dir\chiaki.exe"
+
+      - name: Installed app - the settings screen opens
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\settings-screen" | Out-Null
+          $env:CHIAKI_KBM_SETTINGS = "$env:RUNNER_TEMP\settings-screen\ps5_kbm_settings.toml"
+          $p = Start-Process -FilePath "$env:ProgramFiles\chiaki-ng\chiaki.exe" -ArgumentList '--kbm-settings' -PassThru
+          $window = [IntPtr]::Zero
+          for ($i = 0; $i -lt 60 -and $window -eq [IntPtr]::Zero -and -not $p.HasExited; $i++) {
+            Start-Sleep -Milliseconds 500
+            $p.Refresh()
+            $window = $p.MainWindowHandle
+          }
+          if ($window -eq [IntPtr]::Zero) {
+            Write-Host "FAIL  no settings window appeared"
+            if (-not $p.HasExited) { $p.Kill() } else { Write-Host "the program ended with code $($p.ExitCode)" }
+            exit 1
+          }
+          Write-Host "PASS  the settings screen opened, titled '$($p.MainWindowTitle)'"
+          [void]$p.CloseMainWindow()
+          if (-not $p.WaitForExit(10000)) { $p.Kill() }
+
+      - name: Installed app - real keys, clicks and mouse movement on its test screen
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: |
+          ./tools/kbm-tester/windows-input-test.ps1 -Program "$env:ProgramFiles\chiaki-ng\chiaki.exe" -Arguments --kbm-test -Work (Join-Path $env:RUNNER_TEMP "input-test")
+
+      - name: Uninstall
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: |
+          $dir = "$env:ProgramFiles\chiaki-ng"
+          $p = Start-Process -FilePath "$dir\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+          Write-Host "uninstaller exit code $($p.ExitCode)"
+          for ($i = 0; $i -lt 60 -and (Test-Path "$dir\chiaki.exe"); $i++) { Start-Sleep -Seconds 1 }
+          Start-Sleep -Seconds 3
+          $left = @()
+          if (Test-Path $dir) { $left = @(Get-ChildItem -Recurse -File $dir | ForEach-Object { $_.FullName.Substring($dir.Length + 1) }) }
+          Write-Host ("{0} file(s) left in {1}: {2}" -f $left.Count, $dir, ($left -join ', '))
+          $menu = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\chiaki-ng"
+          Write-Host ("Start menu folder still there: {0}" -f (Test-Path $menu))
+          if ((Test-Path "$dir\chiaki.exe") -or (Test-Path $menu)) { exit 1 }

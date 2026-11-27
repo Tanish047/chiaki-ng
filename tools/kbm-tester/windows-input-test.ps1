@@ -5,9 +5,11 @@
 # Windows key, and giving the mouse back.
 #
 #   windows-input-test.ps1 -Program path\chiaki-kbm-tester.exe -Work some\empty\folder
+#   windows-input-test.ps1 -Program path\chiaki.exe -Arguments --kbm-test -Work some\empty\folder
 param(
     [Parameter(Mandatory = $true)][string]$Program,
-    [Parameter(Mandatory = $true)][string]$Work
+    [Parameter(Mandatory = $true)][string]$Work,
+    [string]$Arguments = ''
 )
 $ErrorActionPreference = 'Stop'
 
@@ -35,6 +37,8 @@ public static class KbmInputTest
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int how);
     [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int max);
     public static int Refused = 0;      // inputs Windows did not take
     public static string Title(IntPtr window)
@@ -89,7 +93,11 @@ function Hold([int]$vk, [int]$ms) {
 
 $VK_W = 0x57; $VK_X = 0x58; $VK_1 = 0x31; $VK_F10 = 0x79; $VK_LWIN = 0x5B; $VK_ESCAPE = 0x1B
 
-$process = Start-Process -FilePath (Resolve-Path $Program).Path -PassThru
+if ($Arguments) {
+    $process = Start-Process -FilePath (Resolve-Path $Program).Path -ArgumentList $Arguments -PassThru
+} else {
+    $process = Start-Process -FilePath (Resolve-Path $Program).Path -PassThru
+}
 $window = [IntPtr]::Zero
 for ($i = 0; $i -lt 60 -and $window -eq [IntPtr]::Zero -and -not $process.HasExited; $i++) {
     Start-Sleep -Milliseconds 500
@@ -105,7 +113,28 @@ Start-Sleep -Milliseconds 1500
 # A build machine can have a window of its own sitting in front (one of them shows a
 # "Microsoft account" window). Whatever is there is noted, everything is minimised, and the
 # tester is kept above other windows for the length of this test.
-$inTheWay = [KbmInputTest]::Title([KbmInputTest]::GetForegroundWindow())
+$blocker = [KbmInputTest]::GetForegroundWindow()
+$inTheWay = [KbmInputTest]::Title($blocker)
+$inTheWayOwner = ''
+if ($blocker -ne [IntPtr]::Zero -and $blocker -ne $window) {
+    $ownerId = [uint32]0
+    [void][KbmInputTest]::GetWindowThreadProcessId($blocker, [ref]$ownerId)
+    $owner = Get-Process -Id $ownerId -ErrorAction SilentlyContinue
+    if ($owner) { $inTheWayOwner = $owner.ProcessName }
+    # Only on GitHub's own throw-away build machines, never on somebody's PC: a window that
+    # is not ours and has a title is asked to close, and its program is ended if it stays.
+    $keep = @('explorer', 'pwsh', 'powershell', 'conhost', 'cmd', 'WindowsTerminal', 'OpenConsole', 'Runner.Worker', 'Runner.Listener', 'csrss', 'winlogon', 'dwm', 'System', 'Idle')
+    if ($env:GITHUB_ACTIONS -eq 'true' -and $inTheWay -and $owner -and $ownerId -ne $process.Id -and ($keep -notcontains $owner.ProcessName)) {
+        [void][KbmInputTest]::PostMessage($blocker, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)   # WM_CLOSE
+        Start-Sleep -Milliseconds 1500
+        if ([KbmInputTest]::GetForegroundWindow() -eq $blocker) {
+            try { Stop-Process -Id $ownerId -Force -ErrorAction Stop; $inTheWayOwner += ', ended' } catch { $inTheWayOwner += ', could not be ended' }
+            Start-Sleep -Milliseconds 1500
+        } else {
+            $inTheWayOwner += ', closed'
+        }
+    }
+}
 try { (New-Object -ComObject Shell.Application).MinimizeAll() } catch { }
 Start-Sleep -Milliseconds 800
 [void][KbmInputTest]::SetWindowPos($window, [IntPtr](-1), 0, 0, 0, 0, 0x3)
@@ -172,7 +201,7 @@ Write-Host $text
 Write-Host "------------------------------------------------------"
 
 Write-Host ("INFO  this machine: screen {0} x {1}, session {2}, interactive: {3}" -f [KbmInputTest]::GetSystemMetrics(0), [KbmInputTest]::GetSystemMetrics(1), [System.Diagnostics.Process]::GetCurrentProcess().SessionId, [Environment]::UserInteractive)
-Write-Host ("INFO  tester window at {0}, {1} to {2}, {3}; in front when the test began: '{4}'; in front before the click: '{5}'" -f $rect.Left, $rect.Top, $rect.Right, $rect.Bottom, $inTheWay, [KbmInputTest]::Title($front))
+Write-Host ("INFO  tester window at {0}, {1} to {2}, {3}; in front when the test began: '{4}' ({5}); in front before the click: '{6}'" -f $rect.Left, $rect.Top, $rect.Right, $rect.Bottom, $inTheWay, $inTheWayOwner, [KbmInputTest]::Title($front))
 Write-Host ("INFO  inputs Windows did not take: {0}" -f [KbmInputTest]::Refused)
 $failed = 0
 function Check([string]$what, [bool]$ok) {
