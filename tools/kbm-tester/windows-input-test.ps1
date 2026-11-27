@@ -74,6 +74,19 @@ public static class KbmInputTest
         input.u.mi.dwFlags = 1;                      // relative movement
         return Send(input);
     }
+    // Moves the mouse the way a real one does: many small steps two thousandths of a second
+    // apart, timed by a stopwatch. A sleep on Windows can last 16 ms, which is as long as the
+    // aim waits before it centres the stick, so slept steps look like a mouse that keeps stopping.
+    public static void Sweep(int dx, int dy, int steps, double everyMs)
+    {
+        System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
+        for (int i = 0; i < steps; i++)
+        {
+            Move(dx, dy);
+            double until = (i + 1) * everyMs;
+            while (watch.Elapsed.TotalMilliseconds < until) System.Threading.Thread.SpinWait(50);
+        }
+    }
     public static bool LeftButton(bool down)
     {
         INPUT input = new INPUT();
@@ -193,9 +206,9 @@ Start-Sleep -Milliseconds 500
 
 # everything together, as a game is played: walk, look and fire held at the same moment
 [void][KbmInputTest]::Key($VK_W, $true); Start-Sleep -Milliseconds 300
-for ($i = 0; $i -lt 25; $i++) { [void][KbmInputTest]::Move(10, 0); Start-Sleep -Milliseconds 10 }
+[KbmInputTest]::Sweep(3, 0, 150, 2)                     # 0.3 s of steady mouse movement
 [void][KbmInputTest]::LeftButton($true)
-for ($i = 0; $i -lt 40; $i++) { [void][KbmInputTest]::Move(10, 0); Start-Sleep -Milliseconds 10 }
+[KbmInputTest]::Sweep(3, 0, 200, 2)
 [void][KbmInputTest]::LeftButton($false); Start-Sleep -Milliseconds 200
 [void][KbmInputTest]::Key($VK_W, $false); Start-Sleep -Milliseconds 500
 
