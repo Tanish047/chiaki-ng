@@ -120,7 +120,7 @@ function Hold([int]$vk, [int]$ms) {
     Start-Sleep -Milliseconds 250
 }
 
-$VK_W = 0x57; $VK_X = 0x58; $VK_1 = 0x31; $VK_F10 = 0x79; $VK_LWIN = 0x5B; $VK_ESCAPE = 0x1B
+$VK_W = 0x57; $VK_A = 0x41; $VK_D = 0x44; $VK_X = 0x58; $VK_1 = 0x31; $VK_F10 = 0x79; $VK_LWIN = 0x5B; $VK_ESCAPE = 0x1B
 
 if ($Arguments) {
     $process = Start-Process -FilePath (Resolve-Path $Program).Path -ArgumentList $Arguments -PassThru
@@ -273,6 +273,14 @@ KeepPlaying 'before walking, looking and firing together'
 Start-Sleep -Milliseconds 200
 [void][KbmInputTest]::Key($VK_W, $false); Start-Sleep -Milliseconds 500
 
+# A pressed against D: the stick goes to the middle. That press is shown as cancelled and is
+# not timed, not even when D is let go 0.4 s later and the stick does go left.
+KeepPlaying 'before the press against its opposite'
+[void][KbmInputTest]::Key($VK_D, $true); Start-Sleep -Milliseconds 250
+[void][KbmInputTest]::Key($VK_A, $true); Start-Sleep -Milliseconds 400
+[void][KbmInputTest]::Key($VK_D, $false); Start-Sleep -Milliseconds 250
+[void][KbmInputTest]::Key($VK_A, $false); Start-Sleep -Milliseconds 400
+
 # the Windows key while playing: it must not open the Start menu or take the window out of front
 KeepPlaying 'before the Windows key'
 Hold $VK_LWIN 80
@@ -341,6 +349,7 @@ if ($times.Count -gt 0) {
 } else {
     Check "every press was timed, and at the mock console within a tenth of a second" $false
 }
+Check "A pressed against D was left untimed, also after D was let go" (($text -match 'latency: "a" not timed') -and -not ($text -match 'latency: "a" was at the mock console'))
 Write-Host ("INFO  with the mouse free, the Windows key " + $(if ($startOpened) { "took the front away from the tester, as it should (Start menu)" } else { "did not change the window in front on this machine, so the Windows-key check above proves little here" }))
 Write-Host "RESULT: $failed check(s) failed"
 if ($failed -ne 0) { exit 1 }

@@ -890,6 +890,34 @@ static void TestLatency()
 	CHECK(meter.Kept() == LatencyMeter::KEPT && Close(meter.Average(), 1.0) && Close(meter.Slowest(), 1.0) && meter.Count() == 64, "the average is over the last fifty presses");
 	meter.Reset();
 	CHECK(meter.Count() == 0 && meter.Kept() == 0 && meter.Waiting() == 0 && meter.LastName().empty(), "and a reset starts again");
+
+	// What is being sent decides whether a press is timed at all. D pressed while A is held:
+	// the stick goes to the middle, D's own control is not in what is sent, so D is left out.
+	// When A is let go 700 ms later and the stick goes right, that is not D arriving late.
+	meter.ConsoleHas(ACTIVE_LS_LEFT, 1000.0);
+	meter.Pressed("d", ACTIVE_LS_RIGHT, 1001.0);
+	std::vector<std::string> left_out = meter.Sent(0);
+	CHECK(left_out.size() == 1 && left_out[0] == "d" && meter.Waiting() == 0, "a press cancelled by the key held against it is left out");
+	CHECK(meter.ConsoleHas(ACTIVE_LS_RIGHT, 1700.0).empty() && meter.Count() == 0, "and letting the other key go later is not timed as that press");
+	// an ordinary press is in what is sent, stays, and is timed when the console has it
+	meter.ConsoleHas(0, 2000.0);
+	meter.Pressed("w", ACTIVE_LS_UP, 2001.0);
+	CHECK(meter.Sent(ACTIVE_LS_UP).empty() && meter.Waiting() == 1, "a press that is in what is sent stays");
+	got = meter.ConsoleHas(ACTIVE_LS_UP, 2001.5);
+	CHECK(got.size() == 1 && got[0].name == "w" && Close(got[0].ms, 0.5), "and is timed as before");
+	// on a slow line: sent, then taken back before it arrived (S pressed against W). It is
+	// dropped without a word, and not timed when the control comes back.
+	meter.ConsoleHas(0, 3000.0);
+	meter.Pressed("w", ACTIVE_LS_UP, 3001.0);
+	CHECK(meter.Sent(ACTIVE_LS_UP).empty(), "sent");
+	CHECK(meter.Sent(0).empty() && meter.Waiting() == 0, "taken back before it arrived: dropped, and not reported as cancelled");
+	CHECK(meter.ConsoleHas(ACTIVE_LS_UP, 3900.0).empty() && meter.Count() == 1, "its control coming back later is not timed");
+	// two presses in one step, one cancelled and one not
+	meter.ConsoleHas(ACTIVE_LS_LEFT, 4000.0);
+	meter.Pressed("d", ACTIVE_LS_RIGHT, 4001.0);
+	meter.Pressed("space", PAD_SQUARE, 4001.0);
+	left_out = meter.Sent(PAD_SQUARE);
+	CHECK(left_out.size() == 1 && left_out[0] == "d" && meter.Waiting() == 1, "only the cancelled one of two is left out");
 }
 
 static void CheckEveryBinding(const Settings &s, const char *label, bool print)

@@ -65,9 +65,9 @@ WHAT YOU SEE
 
   Left     The practice range. It moves only by what the mock console received.
   Right    A controller with the pressed buttons lit and the finger on its touchpad, the
-           numbers the mock console received, "HELD NOW, ALL AT ONCE" (every key and
-           button that is down and what they make together), "LATENCY" (how long each
-           press took to reach the mock console), "SAME AS WHAT CHIAKI-NG SENT", the
+           latency once more, the numbers the mock console received, "HELD NOW, ALL
+           AT ONCE" (every key and button that is down and what they make together),
+           "SAME AS WHAT CHIAKI-NG SENT", the
            last changes, and the packets with their bytes. A window too low for all of
            it leaves the last blocks out: make the window taller to see them.
   Bottom   The last key, how the mouse is read, whether the Windows key is kept from
@@ -113,10 +113,13 @@ SIXTEEN THINGS TO CHECK
     "HELD NOW, ALL AT ONCE" lists mouse_left + w, and the mock console shows R2 and both
     sticks at the same time. Add Space or Left Shift on top: nothing drops out.
     On a laptop touchpad with no mouse, see "ON A LAPTOP TOUCHPAD" below.
- 7. Watch "LATENCY, KEY TO MOCK CONSOLE" while you press keys: every press is timed, with
-    the average and the slowest of the last 50. Expect well under one thousandth of a
-    second. This is the PC's own share only; the network, the PS5 and the picture coming
-    back are not in it, and they are most of what you will feel in a game.
+ 7. Watch the panel "LATENCY, KEY TO MOCK CONSOLE" in the top right corner of the practice
+    range while you press keys: the newest press large, the four before it under it, the
+    average and the slowest of the last 50. Expect well under one thousandth of a second.
+    "cancelled" means the key was pressed against its opposite (D while A is held):
+    nothing new was sent, so there is nothing to time. This is the PC's own share only;
+    the network, the PS5 and the picture coming back are not in it, and they are most of
+    what you will feel in a game.
  8. Hold X and the left mouse button: "R2 128", half way. Let go of X: "R2 255".
  9. Tap 1, 2, 3 and 4: a dot crosses the touchpad of the controller picture and the range
     says "Touchpad swipe left" (right, up, down).

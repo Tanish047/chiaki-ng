@@ -2,6 +2,7 @@
 
 #include "kbmmockgame.h"
 
+#include <QFontMetricsF>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPolygonF>
@@ -192,6 +193,15 @@ void KbmMockGame::LookAt(double heading_degrees, double pitch_degrees)
 	if(heading < 0.0)
 		heading += 360.0;
 	pitch = qBound(-CAMERA_PITCH_LIMIT, pitch_degrees, CAMERA_PITCH_LIMIT);
+	update();
+}
+
+void KbmMockGame::SetLatency(const QList<QPair<QString, QString>> &newest_first, const QString &summary)
+{
+	if(latency_rows == newest_first && latency_summary == summary)
+		return;
+	latency_rows = newest_first;
+	latency_summary = summary;
 	update();
 }
 
@@ -756,6 +766,64 @@ void KbmMockGame::PaintOverlays(QPainter &p)
 		p.drawText(box.adjusted(12, 30, -12, -8), Qt::AlignLeft | Qt::AlignVCenter,
 			p.fontMetrics().elidedText(keyboard_text, Qt::ElideLeft, int(box.width()) - 40) + QStringLiteral("_"));
 	}
+	// The latency of the last presses, top right, where it cannot be missed: the newest
+	// large, the ones before it under it. Below the place where the notes appear.
+	{
+		const double panel_w = qMin(290.0, width() - 24.0);
+		const double x = width() - panel_w - 12.0;
+		const double y = 58.0;
+		const int rows = int(qMin(qsizetype(5), latency_rows.size()));
+		const double rows_h = rows ? 36.0 + (rows - 1) * 20.0 : 24.0;
+		QFont small = font;
+		small.setBold(false);
+		small.setPixelSize(12);
+		const double summary_h = latency_summary.isEmpty() ? 0.0
+			: QFontMetricsF(small).boundingRect(QRectF(0, 0, panel_w - 24, 1000), int(Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap), latency_summary).height() + 4.0;
+		const double panel_h = 26.0 + rows_h + summary_h + 8.0;
+		p.setPen(QPen(GRID, 1));
+		p.setBrush(QColor(0x0d, 0x10, 0x14, 225));
+		p.drawRoundedRect(QRectF(x, y, panel_w, panel_h), 8, 8);
+		const QRectF inner(x + 12, y, panel_w - 24, panel_h);
+		font.setBold(false);
+		font.setPixelSize(11);
+		p.setFont(font);
+		p.setPen(DIM);
+		p.drawText(QRectF(inner.left(), y + 6, inner.width(), 18), Qt::AlignLeft | Qt::AlignVCenter, tr("LATENCY, KEY TO MOCK CONSOLE"));
+		double line = y + 26;
+		if(rows == 0)
+		{
+			font.setPixelSize(14);
+			p.setFont(font);
+			p.setPen(PLAYER);
+			p.drawText(QRectF(inner.left(), line, inner.width(), 24), Qt::AlignLeft | Qt::AlignVCenter, tr("press a key or a button"));
+			line += 24;
+		}
+		for(int i = 0; i < rows; i++)
+		{
+			const bool newest = i == 0;
+			const double row_h = newest ? 36.0 : 20.0;
+			font.setPixelSize(newest ? 24 : 13);
+			font.setBold(newest);
+			p.setFont(font);
+			p.setPen(newest ? PLAYER : DIM);
+			const QFontMetricsF metrics(font);
+			const double time_w = metrics.horizontalAdvance(latency_rows[i].second);
+			p.drawText(QRectF(inner.left(), line, inner.width(), row_h), Qt::AlignRight | Qt::AlignVCenter, latency_rows[i].second);
+			p.drawText(QRectF(inner.left(), line, inner.width() - time_w - 10, row_h), Qt::AlignLeft | Qt::AlignVCenter,
+				metrics.elidedText(latency_rows[i].first, Qt::ElideRight, qMax(20.0, inner.width() - time_w - 10)));
+			line += row_h;
+		}
+		if(!latency_summary.isEmpty())
+		{
+			font.setBold(false);
+			font.setPixelSize(12);
+			p.setFont(font);
+			p.setPen(DIM);
+			p.drawText(QRectF(inner.left(), line + 2, inner.width(), summary_h), Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap, latency_summary);
+		}
+		font.setBold(false);
+	}
+
 	if(paused)
 	{
 		p.fillRect(rect(), QColor(0, 0, 0, 150));

@@ -11,6 +11,8 @@
 
 #include <QColor>
 #include <QPointF>
+#include <QList>
+#include <QPair>
 #include <QString>
 #include <QVector>
 #include <QWidget>
@@ -73,6 +75,13 @@ class KbmMockGame : public QWidget
 		QString KeyboardText() const { return keyboard_text; }
 		bool KeyboardOpen() const { return keyboard_open; }
 
+		/// The latency panel in the top right corner: the last presses, newest first, each a
+		/// name and what to show for it ("0.08 ms"), and one line under them. The newest is
+		/// drawn large.
+		void SetLatency(const QList<QPair<QString, QString>> &newest_first, const QString &summary);
+		QList<QPair<QString, QString>> LatencyRows() const { return latency_rows; }
+		QString LatencySummary() const { return latency_summary; }
+
 	protected:
 		void paintEvent(QPaintEvent *event) override;
 
@@ -115,6 +124,8 @@ class KbmMockGame : public QWidget
 		QString keyboard_text;
 		QString last_action;
 		QColor last_action_color;
+		QList<QPair<QString, QString>> latency_rows;
+		QString latency_summary;
 		QVector<Shot> shot_list;
 		QVector<Target> targets;
 		QVector<Ring> rings;

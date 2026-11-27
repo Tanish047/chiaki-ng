@@ -153,15 +153,20 @@ everything arrived the same as it was sent, and the bytes of the last packets (a
 low for the whole column leaves its last blocks out; make it taller). The practice range
 looks at the controller once per frame, like a game.
 
-Two blocks on the right are for judging play:
+Two things are there for judging play. The latency is shown twice: large in a panel in the
+top right corner of the practice range, where it is seen while playing, and at the top of
+the right-hand column.
 
 - **Held now, all at once**: every key and mouse button that is down at this moment, and
   the controller state they make together. Hold W, move the mouse and press the left
   button: all three must be listed, and the mock console above must show the left stick,
   the right stick and R2 together.
 - **Latency, key to mock console**: for every press, the time from the program being
-  handed the key or click to the mock console having it, with the average and the slowest
-  of the last 50. On a perfect test line this is chiaki-ng's own share and is well under a
+  handed the key or click to the mock console having it. The panel shows the newest press
+  large, the four before it under it, and the average and the slowest of the last 50. A
+  press shown as **cancelled** was made against its opposite key (D while A is held): the
+  stick goes to the middle, nothing new is sent for that key, and there is nothing to time.
+  On a perfect test line this is chiaki-ng's own share and is well under a
   thousandth of a second; with a worse line (L, K) the line's delay is in the number. It is
   **not** the delay you will feel in a game. That also has the keyboard or mouse itself, the
   network, the console, the game and, largest of all, the picture coming back, and none of

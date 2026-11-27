@@ -143,7 +143,7 @@ public static class KbmLive
 [void][KbmLive]::SetProcessDPIAware()
 [void][KbmLive]::SetErrorMode(0x8003)     # a program that cannot start ends with a code instead of waiting behind a message box
 
-$VK_W = 0x57; $VK_X = 0x58; $VK_1 = 0x31; $VK_2 = 0x32; $VK_F10 = 0x79; $VK_LWIN = 0x5B; $VK_ESCAPE = 0x1B
+$VK_W = 0x57; $VK_A = 0x41; $VK_D = 0x44; $VK_X = 0x58; $VK_1 = 0x31; $VK_2 = 0x32; $VK_F10 = 0x79; $VK_LWIN = 0x5B; $VK_ESCAPE = 0x1B
 $TOPMOST = [IntPtr](-1)
 
 function Hold([int]$vk, [int]$ms) {
@@ -287,6 +287,14 @@ try {
         [void][KbmLive]::Key($VK_W, $false); Start-Sleep -Milliseconds 500
         if ([KbmLive]::GetForegroundWindow() -ne $window) { $stopped = 'after walking, looking and firing together'; break }
 
+        # A pressed against D: the stick goes to the middle. That press is shown as cancelled and
+        # is not timed, not even when D is let go 0.4 s later and the stick does go left.
+        [void][KbmLive]::Key($VK_D, $true); Start-Sleep -Milliseconds 250
+        [void][KbmLive]::Key($VK_A, $true); Start-Sleep -Milliseconds 400
+        [void][KbmLive]::Key($VK_D, $false); Start-Sleep -Milliseconds 250
+        [void][KbmLive]::Key($VK_A, $false); Start-Sleep -Milliseconds 400
+        if ([KbmLive]::GetForegroundWindow() -ne $window) { $stopped = 'after the press against its opposite'; break }
+
         Hold $VK_LWIN 80                                                   # must not open the Start menu while playing
         Start-Sleep -Milliseconds 1500
         $stillInFront = [KbmLive]::GetForegroundWindow() -eq $window
@@ -352,6 +360,7 @@ if (Test-Path $log) {
     } else {
         Check "every press was timed, and at the mock console within a tenth of a second" $false
     }
+    Check "A pressed against D was left untimed, also after D was let go" (($text -match 'latency: "a" not timed') -and -not ($text -match 'latency: "a" was at the mock console'))
     # a laptop touchpad: Windows' protection against touches while typing must be off while playing, and back afterwards
     Write-Host ("INFO  touchpad before: {0}; while playing: {1}; after: {2}" -f $touchpadBefore, $touchpadPlaying, $touchpadAfter)
     if ($touchpadBefore -match '^level ([1-4]), no mouse attached$') {

@@ -487,6 +487,9 @@ class KbmTestWindow : public QWidget
 				{
 					const double arrived_ms = NowMs() - static_cast<double>(kbm->EventAgeNs()) / 1e6;
 					latency.Pressed(name.toStdString(), kbm::ActiveMask(kbm::ExpectedStateFor(binding->second, s)), arrived_ms);
+					// once the key's own event has been handled: a press that put nothing
+					// new on the controller is not timed (see NoteSent)
+					QTimer::singleShot(0, this, [this]() { NoteSent(); });
 				}
 				text_stale = true;
 			});
@@ -521,6 +524,7 @@ class KbmTestWindow : public QWidget
 
 			SendState();
 			RefreshText();
+			ShowLatency();
 			auto *timer = new QTimer(this);
 			timer->setTimerType(Qt::PreciseTimer);
 			connect(timer, &QTimer::timeout, this, [this]() { Frame(); });
@@ -567,7 +571,8 @@ class KbmTestWindow : public QWidget
 				value = next;
 				longest_late_ms = latest_late_ms = 0;
 				latency.Reset(); // the numbers of another line would be mixed in
-				recent_latency.clear();
+				latency_rows.clear();
+				ShowLatency();
 				logged_latency_count = 0;
 				log.Line(QStringLiteral("test line: %1 % of packets lost, %2 ms delay").arg(line.loss_percent).arg(line.delay_ms));
 				text_stale = true;
@@ -712,6 +717,50 @@ class KbmTestWindow : public QWidget
 		}
 
 		// what StreamSession does with a new state: hand it to the feedback sender
+		// What chiaki-ng is sending now, for the latency meter. A press that is not in it put
+		// nothing new on the controller: D pressed while A is held leaves the stick in the
+		// middle. It is shown and logged as cancelled, and not timed: the stick going right
+		// later, when A is let go, is not the D press arriving.
+		void NoteSent()
+		{
+			for(const std::string &left_out : latency.Sent(kbm::ActiveMask(kbm->GetPadState())))
+			{
+				const QString name = QString::fromStdString(left_out);
+				AddLatencyRow(name, QStringLiteral("cancelled"));
+				log.Line(QStringLiteral("latency: \"%1\" not timed: a key held against it cancelled it, so it put nothing new on the controller").arg(name));
+			}
+		}
+
+		void AddLatencyRow(const QString &name, const QString &shown)
+		{
+			latency_rows.prepend(qMakePair(name, shown));
+			while(latency_rows.size() > 5)
+				latency_rows.removeLast();
+			ShowLatency();
+			text_stale = true;
+		}
+
+		QString LatencyNote() const
+		{
+			return line.delay_ms > 0 || line.loss_percent > 0
+				? QStringLiteral("the worse test line is in these numbers")
+				: QStringLiteral("this PC's part only: no network, PS5 or picture");
+		}
+
+		// the panel in the practice range, drawn large so that it is seen while playing
+		void ShowLatency()
+		{
+			QString summary;
+			if(latency.Count() > 0)
+				summary = QStringLiteral("average %1, slowest %2 (last %3)\n").arg(Milliseconds(latency.Average()), Milliseconds(latency.Slowest())).arg(latency.Kept());
+			// "cancelled" needs a word of explanation where it is shown
+			bool cancelled = false;
+			for(const QPair<QString, QString> &row : latency_rows)
+				cancelled = cancelled || row.second == QStringLiteral("cancelled");
+			game->SetLatency(latency_rows, summary + LatencyNote()
+				+ (cancelled ? QStringLiteral("\ncancelled: pressed against the opposite key, so nothing new was sent and there is nothing to time") : QString()));
+		}
+
 		void SendState()
 		{
 			const ChiakiControllerState state = kbm->GetState();
@@ -719,6 +768,7 @@ class KbmTestWindow : public QWidget
 			in_flight.push_back({ clock.elapsed(), wanted });
 			if(in_flight.size() > 4000)
 				in_flight.pop_front();
+			NoteSent();
 			wire->Send(state);
 			Pump();
 			states_sent++;
@@ -789,9 +839,7 @@ class KbmTestWindow : public QWidget
 				for(const kbm::LatencyMeter::Arrival &arrival : latency.ConsoleHas(active, NowMs()))
 				{
 					const QString name = QString::fromStdString(arrival.name);
-					recent_latency.push_back(QStringLiteral("\"%1\" %2").arg(name, Milliseconds(arrival.ms)));
-					if(recent_latency.size() > 3)
-						recent_latency.pop_front();
+					AddLatencyRow(name, Milliseconds(arrival.ms));
 					log.Line(QStringLiteral("latency: \"%1\" was at the mock console %2 after the program was handed it").arg(name, Milliseconds(arrival.ms)));
 				}
 			});
@@ -867,7 +915,20 @@ class KbmTestWindow : public QWidget
 			QTextStream out(&text);
 			QList<int> block_ends; // where each block of this column ends, for WholeBlocks
 			const auto block_done = [&]() { out.flush(); block_ends.append(int(text.size())); };
-			out << "RECEIVED BY THE MOCK CONSOLE\n";
+			// the latency block comes first: it is what a small window must never leave out
+			out << "LATENCY, KEY TO MOCK CONSOLE\n";
+			if(latency_rows.isEmpty())
+				out << "  press a key or a button\n";
+			else
+			{
+				out << "  last press: \"" << latency_rows.first().first << "\"  " << latency_rows.first().second << "\n";
+				if(latency.Count() > 0)
+					out << QStringLiteral("  last %1: average %2, slowest %3\n").arg(latency.Kept()).arg(Milliseconds(latency.Average()), Milliseconds(latency.Slowest()));
+			}
+			out << "  (" << LatencyNote() << ")\n";
+
+			block_done();
+			out << "\nRECEIVED BY THE MOCK CONSOLE\n";
 			out << "  " << DescribeConsoleState(got) << "\n";
 			out << QStringLiteral("  left stick   x %1   y %2\n").arg(int(got.left_x), 6).arg(int(got.left_y), 6);
 			out << QStringLiteral("  right stick  x %1   y %2\n").arg(int(got.right_x), 6).arg(int(got.right_y), 6);
@@ -885,26 +946,6 @@ class KbmTestWindow : public QWidget
 				const std::string sends = kbm::DescribePadState(kbm->GetPadState());
 				out << "  chiaki-ng sends: " << (sends.empty() ? QStringLiteral("nothing pressed") : QString::fromStdString(sends)) << "\n";
 			}
-
-			block_done();
-			out << "\nLATENCY, KEY TO MOCK CONSOLE\n";
-			if(latency.Count() == 0)
-				out << "  press a key or a button\n";
-			else
-			{
-				out << "  last press: \"" << QString::fromStdString(latency.LastName()) << "\"  " << Milliseconds(latency.Last()) << "\n";
-				out << QStringLiteral("  last %1: average %2, slowest %3\n").arg(latency.Kept()).arg(Milliseconds(latency.Average()), Milliseconds(latency.Slowest()));
-				if(!recent_latency.empty())
-				{
-					QStringList parts;
-					for(size_t i = recent_latency.size(); i-- > 0;)
-						parts.append(recent_latency[i]);
-					out << "  " << parts.join(QStringLiteral(", ")) << "\n";
-				}
-			}
-			out << (line.delay_ms > 0 || line.loss_percent > 0
-				? "  (the worse test line is in these numbers)\n"
-				: "  (this PC's part only: no network, PS5 or picture)\n");
 
 			block_done();
 			out << "\nSAME AS WHAT CHIAKI-NG SENT\n";
@@ -1008,7 +1049,7 @@ class KbmTestWindow : public QWidget
 		QString last_message;
 		QString last_refusal;
 		kbm::LatencyMeter latency;           // every press, from the program being handed it to the mock console having it
-		std::deque<QString> recent_latency;  // the last few, for the screen
+		QList<QPair<QString, QString>> latency_rows; // the last few presses, newest first: name, and what to show for it
 		int logged_latency_count = 0;
 		uint32_t together_logged = 0;        // the controls in use (the mouse apart) at the last "together" line
 		QSet<int> fingers_logged; // touchpad fingers whose "down" line is in the log

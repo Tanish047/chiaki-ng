@@ -1700,7 +1700,28 @@ void LatencyMeter::Pressed(const std::string &name, uint32_t should_be_active, d
 	}
 	if(waiting.size() >= 64)
 		waiting.erase(waiting.begin());
-	waiting.push_back({ name, should_be_active, now_ms });
+	waiting.push_back({ name, should_be_active, now_ms, false });
+}
+
+std::vector<std::string> LatencyMeter::Sent(uint32_t sent_active)
+{
+	std::vector<std::string> left_out;
+	for(auto it = waiting.begin(); it != waiting.end();)
+	{
+		if((sent_active & it->mask) == it->mask)
+		{
+			it->sent = true;
+			++it;
+			continue;
+		}
+		// Not in what is being sent. A press that never was put nothing new on the controller.
+		// One that was, and no longer is, has been taken back before it arrived (on a slow
+		// test line). Either way, its control showing up later is not this press arriving.
+		if(!it->sent)
+			left_out.push_back(it->name);
+		it = waiting.erase(it);
+	}
+	return left_out;
 }
 
 std::vector<LatencyMeter::Arrival> LatencyMeter::ConsoleHas(uint32_t active, double now_ms)

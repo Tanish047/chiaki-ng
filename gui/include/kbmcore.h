@@ -338,6 +338,12 @@ class LatencyMeter
 		};
 
 		void Pressed(const std::string &name, uint32_t should_be_active, double now_ms);
+		/// Call with what chiaki-ng is sending, each time that changes and before the console
+		/// is asked. A press whose control is not in it is not timed: it put nothing new on
+		/// the controller (D pressed while A is held leaves the stick in the middle), and its
+		/// control showing up later, when A is let go, is not this press arriving. Returns
+		/// the names of the presses left out that way.
+		std::vector<std::string> Sent(uint32_t sent_active);
 		/// Returns the presses that have arrived with this change, oldest first.
 		std::vector<Arrival> ConsoleHas(uint32_t active, double now_ms);
 		void Reset();
@@ -356,6 +362,7 @@ class LatencyMeter
 			std::string name;
 			uint32_t mask;
 			double at_ms;
+			bool sent; // its control has been in what chiaki-ng sent
 		};
 		std::vector<Press> waiting;
 		std::vector<double> recent;
