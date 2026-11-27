@@ -19,6 +19,8 @@ int main(int argc, char *argv[]) { return real_main(argc, argv); }
 #include <controllermanager.h>
 #include <discoverymanager.h>
 #include <qmlmainwindow.h>
+#include <kbminput.h>
+#include <kbmsettingsdialog.h>
 #include <QApplication>
 #include <QtTypes>
 
@@ -148,6 +150,18 @@ int real_main(int argc, char *argv[])
 #else
 	QGuiApplication::setWindowIcon(QIcon(":/icons/chiaking.svg"));
 #endif
+
+	// Keyboard and mouse test without a console: --kbm-test opens a live view,
+	// --kbm-check prints the automatic check and exits.
+	{
+		const QStringList raw_args = app.arguments();
+		const bool kbm_check = raw_args.contains(QStringLiteral("--kbm-check"));
+		if(kbm_check || raw_args.contains(QStringLiteral("--kbm-test")))
+			return KbmRunTest(kbm_check);
+		// --kbm-settings opens the keyboard and mouse settings screen on its own
+		if(raw_args.contains(QStringLiteral("--kbm-settings")))
+			return KbmRunSettings();
+	}
 
 	QCommandLineParser parser;
 	parser.setOptionsAfterPositionalArgumentsMode(QCommandLineParser::ParseAsPositionalArguments);

@@ -4,6 +4,7 @@
 #include "chiaki/log.h"
 #include "chiaki/time.h"
 #include "streamsession.h"
+#include "kbminput.h"
 
 #include <qpa/qplatformnativeinterface.h>
 
@@ -2756,6 +2757,9 @@ void QmlMainWindow::setKeepVideo(bool keep)
 
 void QmlMainWindow::grabInput()
 {
+    // a menu or dialog is opening: give the mouse and keys back before it shows
+    if (session && session->GetKbm())
+        session->GetKbm()->ReleaseCapture();
     setCursor(Qt::ArrowCursor);
     grab_input++;
     if (session)
@@ -7703,6 +7707,11 @@ bool QmlMainWindow::nvidiaCard() const
 
 bool QmlMainWindow::event(QEvent *event)
 {
+    // Built-in keyboard and mouse play sees every event first. While the mouse is captured
+    // it uses the keys, buttons and wheel itself; otherwise everything works as before.
+    if (session && session->GetKbm() && session->GetKbm()->HandleWindowEvent(this, event, grab_input != 0 || !has_video))
+        return true;
+
     switch (event->type()) {
     case QEvent::MouseMove:
     case QEvent::MouseButtonPress:

@@ -147,6 +147,8 @@ struct MicBuf
 	uint32_t current_byte;
 };
 
+class KbmInput;
+
 class StreamSession : public QObject
 {
 	friend class StreamSessionPrivate;
@@ -220,6 +222,7 @@ class StreamSession : public QObject
 		bool rumble_haptics_on;
 		float PS_TOUCHPAD_MAX_X, PS_TOUCHPAD_MAX_Y;
 		ChiakiControllerState keyboard_state;
+		KbmInput *kbm = nullptr; // built-in keyboard and mouse play
 		ChiakiControllerState touch_state;
 		QMap<int, uint8_t> touch_tracker;
 		int8_t mouse_touch_id;
@@ -365,6 +368,7 @@ class StreamSession : public QObject
 #if CHIAKI_LIB_ENABLE_PI_DECODER
 		ChiakiPiDecoder *GetPiDecoder()	{ return pi_decoder; }
 #endif
+		KbmInput *GetKbm()	{ return kbm; }
 		void HandleKeyboardEvent(QKeyEvent *event);
 		void HandleTouchEvent(QTouchEvent *event, qreal width, qreal height);
 		void HandleDpadTouchEvent(ChiakiControllerState *state, bool placeholder = false);

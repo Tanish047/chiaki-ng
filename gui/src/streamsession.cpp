@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 
 #include <streamsession.h>
+#include "kbminput.h"
+#include "kbmsettingsdialog.h"
 #include <settings.h>
 #include <controllermanager.h>
 
@@ -516,6 +518,25 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
 	chiaki_controller_state_set_idle(&touch_state);
 	touch_tracker=QMap<int, uint8_t>();
 	mouse_touch_id=-1;
+	// Built-in keyboard and mouse play: its state is sent together with any real controller.
+	kbm = new KbmInput(this);
+	kbm->LoadSettings();
+	// Typing into the console's on-screen keyboard needs the console to report that keyboard.
+	// chiaki-ng leaves that switched off; it is asked for only when the settings say so.
+	chiaki_connect_info.enable_keyboard = kbm->GetSettings().enabled && kbm->GetSettings().console_typing;
+	connect(kbm, &KbmInput::CaptureChanged, this, [this](bool) {
+		// a key held while capture starts or ends must not stay pressed in the ordinary key mapping
+		chiaki_controller_state_set_idle(&keyboard_state);
+		mouse_touch_id = -1;
+	});
+	connect(kbm, &KbmInput::StateChanged, this, &StreamSession::SendFeedbackState);
+	connect(kbm, &KbmInput::SettingsRequested, this, [this]() { KbmOpenSettings(kbm); });
+	// text typed while the console's on-screen keyboard is open
+	connect(kbm, &KbmInput::ConsoleTextChanged, this, [this](const QString &text) {
+		chiaki_session_keyboard_set_text(&session, text.toUtf8().constData());
+	});
+	connect(kbm, &KbmInput::ConsoleTextAccepted, this, [this]() { chiaki_session_keyboard_accept(&session); });
+	connect(kbm, &KbmInput::ConsoleTextRejected, this, [this]() { chiaki_session_keyboard_reject(&session); });
 	dpad_touch_id =-1;
 	chiaki_controller_state_set_idle(&dpad_touch_state);
 	dpad_touch_value = QPair<uint16_t, uint16_t>(0,0);
@@ -1284,6 +1305,11 @@ void StreamSession::DpadSendFeedbackState()
 	chiaki_controller_state_or(&state, &state, &sdeck_state);
 #endif
 	chiaki_controller_state_or(&state, &state, &keyboard_state);
+	if(kbm)
+	{
+		ChiakiControllerState kbm_state = kbm->GetState();
+		chiaki_controller_state_or(&state, &state, &kbm_state);
+	}
 	chiaki_controller_state_or(&state, &state, &touch_state);
 
 	if(input_block)
@@ -1340,6 +1366,11 @@ void StreamSession::SendFeedbackState()
 	chiaki_controller_state_or(&state, &state, &sdeck_state);
 #endif
 	chiaki_controller_state_or(&state, &state, &keyboard_state);
+	if(kbm)
+	{
+		ChiakiControllerState kbm_state = kbm->GetState();
+		chiaki_controller_state_or(&state, &state, &kbm_state);
+	}
 	chiaki_controller_state_or(&state, &state, &touch_state);
 
 	if(input_block)
@@ -2402,6 +2433,27 @@ void StreamSession::Event(ChiakiEvent *event)
 		case CHIAKI_EVENT_REGIST:
 			emit AutoRegistSucceeded(event->host);
 			break;
+		case CHIAKI_EVENT_KEYBOARD_OPEN:
+		case CHIAKI_EVENT_KEYBOARD_TEXT_CHANGE:
+		case CHIAKI_EVENT_KEYBOARD_REMOTE_CLOSE:
+		{
+			// the console's on-screen keyboard: let the keyboard type into it. The text is
+			// copied here, and KbmInput is told on its own thread.
+			const ChiakiEventType type = event->type;
+			const QString text = event->keyboard.text_str ? QString::fromUtf8(event->keyboard.text_str) : QString();
+			if(kbm)
+			{
+				QMetaObject::invokeMethod(kbm, [this, type, text]() {
+					if(type == CHIAKI_EVENT_KEYBOARD_OPEN)
+						kbm->ConsoleKeyboardOpened(text);
+					else if(type == CHIAKI_EVENT_KEYBOARD_TEXT_CHANGE)
+						kbm->ConsoleKeyboardText(text);
+					else
+						kbm->ConsoleKeyboardClosed();
+				}, Qt::QueuedConnection);
+			}
+			break;
+		}
 		case CHIAKI_EVENT_LOGIN_PIN_REQUEST:
 			emit LoginPINRequested(event->login_pin_request.pin_incorrect);
 			break;
