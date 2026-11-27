@@ -1,0 +1,14 @@
+chiaki-ng needs the file vulkan-1.dll. The graphics driver normally installs it, and then
+this folder is not needed. Leave it alone if chiaki-ng starts.
+
+If Windows says that vulkan-1.dll was not found when chiaki-ng starts (this can happen in a
+virtual machine such as Parallels):
+
+1. Copy vulkan-1.dll from this folder into the folder above, next to chiaki.exe.
+2. Start "chiaki-ng (OpenGL)" from the Start menu, or chiaki.exe --opengl.
+
+Whether the picture then shows depends on the virtual machine's graphics. This has not been
+tried. The keyboard and mouse test and the settings screen do not need the picture part and
+start either way once the file is in place.
+
+The file is the Vulkan loader from MSYS2 (package vulkan-loader, Apache License 2.0).

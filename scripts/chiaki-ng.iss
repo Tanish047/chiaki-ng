@@ -85,8 +85,20 @@ Source: "{#MyAppPath}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs 
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 ; Switches the renderer to OpenGL for systems where Vulkan shows a blank window or crashes
 Name: "{group}\{#MyAppName} (OpenGL)"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--opengl"
+; Keyboard and mouse play: the test screen that needs no console, and the settings screen
+Name: "{group}\Keyboard and mouse test"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--kbm-test"
+Name: "{group}\Keyboard and mouse settings"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--kbm-settings"
+; The two guides are put into the folder by the build recipe; without them these two entries are left out
+Name: "{group}\Keyboard and mouse guide"; Filename: "{app}\Keyboard and mouse guide.txt"; Check: GuideIsThere('Keyboard and mouse guide.txt')
+Name: "{group}\First connection guide"; Filename: "{app}\First connection guide.txt"; Check: GuideIsThere('First connection guide.txt')
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
+[Code]
+// True when the build put this guide into the folder the installer is made from
+function GuideIsThere(Name: String): Boolean;
+begin
+  Result := FileExists(ExpandConstant('{app}\') + Name);
+end;

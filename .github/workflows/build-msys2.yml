@@ -104,6 +104,9 @@ jobs:
       - name: Deploy chiaki-ng
         run: |
           ./scripts/deploy-windows-msys2.sh chiaki-ng-Win build/gui/chiaki.exe "${{ github.workspace }}/build/third-party/cpp-steam-tools" /mingw64 gui/src/qml
+          # the two guides, as text files the Start menu can open
+          cp KEYBOARD_MOUSE.md "chiaki-ng-Win/Keyboard and mouse guide.txt"
+          cp FIRST_CONNECTION.md "chiaki-ng-Win/First connection guide.txt"
 
       - name: Package chiaki-ng
         run: |
