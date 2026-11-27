@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, macos-15, macos-26]
+        os: [macos-15, macos-26]
     steps:
       - uses: actions/checkout@v7
 
@@ -98,7 +98,9 @@ jobs:
         run: |
           "$RUNNER_TEMP/Applications/chiaki-ng.app/Contents/MacOS/chiaki" > "$RUNNER_TEMP/app-output.txt" 2>&1 &
           pid=$!
-          sleep 30
+          sleep 12
+          screencapture -x "$RUNNER_TEMP/mac-app-screen-early.png" || true
+          sleep 18
           if kill -0 "$pid" 2>/dev/null; then
             echo "RESULT: the app was still running after 30 seconds."
             if screencapture -x "$RUNNER_TEMP/mac-app-screen.png"; then echo "screen picture taken"; else echo "no screen picture"; fi
@@ -116,7 +118,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: mac-app-screen-${{ matrix.os }}
-          path: ${{ runner.temp }}/mac-app-screen.png
+          path: ${{ runner.temp }}/mac-app-screen*.png
           if-no-files-found: ignore
           retention-days: 7
 

@@ -1,6 +1,8 @@
 chiaki-ng keyboard and mouse tester for the Mac (Apple Silicon: M1, M2 and later)
 ==================================================================================
 
+It needs macOS 15 (Sequoia) or later.
+
 This is the test window of chiaki-ng's built-in keyboard and mouse play as a program of its
 own. It needs no PS5 and no driver. The only thing it leaves behind is one settings file in
 your home folder.

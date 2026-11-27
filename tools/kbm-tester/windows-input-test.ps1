@@ -151,11 +151,29 @@ if ([KbmInputTest]::GetForegroundWindow() -ne $window) {
     [void][KbmInputTest]::SetForegroundWindow($window)
     Start-Sleep -Milliseconds 700
 }
+# Still not in front (a search panel or a menu can open when another window closes): do what
+# a person would do, up to five times. Escape closes the panel, and a click on the tester's
+# own title bar brings the tester forward without starting play.
+$rect = New-Object KbmInputTest+RECT
+$tries = 0
+for (; $tries -lt 5 -and [KbmInputTest]::GetForegroundWindow() -ne $window; $tries++) {
+    Hold $VK_ESCAPE 40
+    Start-Sleep -Milliseconds 500
+    [void][KbmInputTest]::ShowWindow($window, 9)
+    [void][KbmInputTest]::SetForegroundWindow($window)
+    Start-Sleep -Milliseconds 500
+    if ([KbmInputTest]::GetForegroundWindow() -ne $window) {
+        [void][KbmInputTest]::GetWindowRect($window, [ref]$rect)
+        [void][KbmInputTest]::SetCursorPos($rect.Left + 200, $rect.Top + 12)
+        Start-Sleep -Milliseconds 300
+        [void][KbmInputTest]::LeftButton($true); Start-Sleep -Milliseconds 80; [void][KbmInputTest]::LeftButton($false)
+        Start-Sleep -Milliseconds 900
+    }
+}
 $front = [KbmInputTest]::GetForegroundWindow()
 $inFront = $front -eq $window
 
 # click inside the practice range: this captures the mouse and keyboard
-$rect = New-Object KbmInputTest+RECT
 [void][KbmInputTest]::GetWindowRect($window, [ref]$rect)
 [void][KbmInputTest]::SetCursorPos($rect.Left + 300, $rect.Top + 300)
 Start-Sleep -Milliseconds 300
@@ -201,7 +219,7 @@ Write-Host $text
 Write-Host "------------------------------------------------------"
 
 Write-Host ("INFO  this machine: screen {0} x {1}, session {2}, interactive: {3}" -f [KbmInputTest]::GetSystemMetrics(0), [KbmInputTest]::GetSystemMetrics(1), [System.Diagnostics.Process]::GetCurrentProcess().SessionId, [Environment]::UserInteractive)
-Write-Host ("INFO  tester window at {0}, {1} to {2}, {3}; in front when the test began: '{4}' ({5}); in front before the click: '{6}'" -f $rect.Left, $rect.Top, $rect.Right, $rect.Bottom, $inTheWay, $inTheWayOwner, [KbmInputTest]::Title($front))
+Write-Host ("INFO  tester window at {0}, {1} to {2}, {3}; in front when the test began: '{4}' ({5}); in front before the click: '{6}' (extra tries: {7})" -f $rect.Left, $rect.Top, $rect.Right, $rect.Bottom, $inTheWay, $inTheWayOwner, [KbmInputTest]::Title($front), $tries)
 Write-Host ("INFO  inputs Windows did not take: {0}" -f [KbmInputTest]::Refused)
 $failed = 0
 function Check([string]$what, [bool]$ok) {

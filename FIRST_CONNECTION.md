@@ -117,5 +117,8 @@ data either way. More delay on the line is felt in the aim first.
 - chiaki-ng is not made or supported by Sony.
 - Some games do not allow keyboard-and-mouse conversion in their online modes. Story mode is
   the safer place.
-- On a Mac, chiaki-ng's own install page says its Mac package needs macOS 15 or later on
-  Apple Silicon.
+- On a Mac, this build needs macOS 15 or later on Apple Silicon; chiaki-ng's own install page
+  says the same of its Mac package.
+- On a Mac, the first time chiaki-ng starts, macOS asks whether it may find devices on your
+  local network. Choose **Allow**: without it chiaki-ng cannot find the PS5. To change the
+  answer later: System Settings, Privacy & Security, Local Network.
