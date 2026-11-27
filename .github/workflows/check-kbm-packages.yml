@@ -306,6 +306,8 @@ jobs:
             $bmp.Dispose()
           }
           $exe = "$env:ProgramFiles\chiaki-ng\chiaki.exe"
+          # without a console window Qt writes its messages for a debugger only; this sends them to the files read below
+          $env:QT_FORCE_STDERR_LOGGING = '1'
           foreach ($mode in @('', '--opengl')) {
             $label = if ($mode) { 'opengl' } else { 'vulkan' }
             $out = "$env:RUNNER_TEMP\app-$label-out.txt"
