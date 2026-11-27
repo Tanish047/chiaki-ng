@@ -288,6 +288,58 @@ jobs:
         run: |
           ./tools/kbm-tester/windows-input-test.ps1 -Program "$env:ProgramFiles\chiaki-ng\chiaki.exe" -Arguments --kbm-test -Work (Join-Path $env:RUNNER_TEMP "input-test")
 
+      - name: Installed app - started as a user would, for half a minute (for information)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          # A build machine has no real graphics card, so this says only whether the main
+          # window gets as far as showing itself here; the picture is kept for a person to judge.
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          function Shot([string]$path) {
+            $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size)
+            $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+            $g.Dispose()
+            $bmp.Dispose()
+          }
+          $exe = "$env:ProgramFiles\chiaki-ng\chiaki.exe"
+          foreach ($mode in @('', '--opengl')) {
+            $label = if ($mode) { 'opengl' } else { 'vulkan' }
+            $out = "$env:RUNNER_TEMP\app-$label-out.txt"
+            $err = "$env:RUNNER_TEMP\app-$label-err.txt"
+            if ($mode) {
+              $p = Start-Process -FilePath $exe -ArgumentList $mode -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+            } else {
+              $p = Start-Process -FilePath $exe -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+            }
+            Start-Sleep -Seconds 25
+            $p.Refresh()
+            if ($p.HasExited) {
+              Write-Host "RESULT ($label): the app ended by itself with code $($p.ExitCode)"
+            } else {
+              Write-Host "RESULT ($label): still running after 25 seconds; its window is titled '$($p.MainWindowTitle)'"
+              try { Shot "$env:RUNNER_TEMP\windows-app-$label.png"; Write-Host "screen picture taken" } catch { Write-Host "no screen picture: $_" }
+              $p.Kill()
+              [void]$p.WaitForExit(5000)
+            }
+            Write-Host "--- what the app wrote ($label, first lines) ---"
+            Get-Content $err -TotalCount 40 -ErrorAction SilentlyContinue
+            Get-Content $out -TotalCount 20 -ErrorAction SilentlyContinue
+          }
+          exit 0
+
+      - name: Keep the screen pictures
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-app-screen-${{ matrix.msystem }}
+          path: ${{ runner.temp }}/windows-app-*.png
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Uninstall
         if: ${{ !cancelled() }}
         timeout-minutes: 10
