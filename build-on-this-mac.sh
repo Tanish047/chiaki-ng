@@ -47,11 +47,10 @@ limited() {
 MACOS="$(sw_vers -productVersion)"
 ARCH="$(uname -m)"
 say "Building chiaki-ng with browser play on macOS $MACOS ($ARCH), started $(date '+%H:%M'). This takes 30 to 60 minutes."
-if [ "${MACOS%%.*}" -lt 14 ]; then
-	echo "This Mac runs an older macOS. Homebrew may have to build the libraries itself, which can take several hours."
-fi
 if [ "$ARCH" != "arm64" ]; then
-	echo "This Mac has an Intel chip. The build should work, but it has only been tested on Apple chips."
+	echo "This Mac has an Intel chip. Homebrew no longer has ready-made libraries for Intel Macs, so they are built here: this can take several hours."
+elif [ "${MACOS%%.*}" -lt 15 ]; then
+	echo "This Mac runs macOS $MACOS. Homebrew has ready-made libraries for macOS 15 and newer only, so they are built here: this can take several hours. Updating macOS first makes it much faster."
 fi
 FREE_GB="$(df -g "$HOME" | awk 'NR==2 {print $4}')"
 if [ "${FREE_GB:-0}" -lt 10 ]; then
