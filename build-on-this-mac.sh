@@ -6,7 +6,7 @@
 #
 #   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Tanish047/chiaki-ng/bridge/build-on-this-mac.sh)"
 #
-# It takes 30 to 60 minutes and about 10 GB of disk. It may ask for this Mac's password
+# It takes about 15 to 45 minutes and about 10 GB of disk. It may ask for this Mac's password
 # (for Apple's command line tools and Homebrew). What it builds stays in ~/chiaki-ng-build;
 # the log is ~/chiaki-ng-build/build.log. Running it again builds the newest version.
 
@@ -46,7 +46,7 @@ limited() {
 [ "$(uname -s)" = "Darwin" ] || fail "this script is for a Mac."
 MACOS="$(sw_vers -productVersion)"
 ARCH="$(uname -m)"
-say "Building chiaki-ng with browser play on macOS $MACOS ($ARCH), started $(date '+%H:%M'). This takes 30 to 60 minutes."
+say "Building chiaki-ng with browser play on macOS $MACOS ($ARCH), started $(date '+%H:%M'). This takes about 15 to 45 minutes."
 if [ "$ARCH" != "arm64" ]; then
 	echo "This Mac has an Intel chip. Homebrew no longer has ready-made libraries for Intel Macs, so they are built here: this can take several hours."
 elif [ "${MACOS%%.*}" -lt 15 ]; then
@@ -126,6 +126,7 @@ if [ ! -f "$SDL/lib/libSDL2-2.0.0.dylib" ] || [ ! -f "$SDL/lib/libSDL3.dylib" ];
 	mkdir -p "$WORK/sdl-src/scripts"
 	cp scripts/build-sdl2-compat.sh "$WORK/sdl-src/scripts/"
 	INSTALL_PREFIX="$SDL" bash "$WORK/sdl-src/scripts/build-sdl2-compat.sh"
+	rm -rf "$WORK/sdl-src"
 fi
 cp "$SDL/lib/pkgconfig/sdl2-compat.pc" "$SDL/lib/pkgconfig/sdl2.pc"
 export PKG_CONFIG_PATH="$SDL/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
@@ -138,6 +139,15 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCHIAKI_ENABLE_CLI=OFF 
 	-DCMAKE_PREFIX_PATH="$SDL;$BP/opt/openssl@3;$BP/opt/qt@6;$BP/opt/protobuf@29"
 export CPATH="$BP/opt/ffmpeg/include"
 cmake --build build --target chiaki
+
+say "Checking the keyboard and mouse handling"
+CHECK_HOME="$(mktemp -d)"
+if limited 180 env HOME="$CHECK_HOME" QT_QPA_PLATFORM=offscreen build/gui/chiaki.app/Contents/MacOS/chiaki --kbm-check > "$WORK/kbm-check.txt" 2>&1; then
+	grep -E "Automatic check|Mock console" "$WORK/kbm-check.txt" || true
+else
+	echo "(the keyboard and mouse self-check did not finish here; it does not stop chiaki-ng from working. Details: $WORK/kbm-check.txt)"
+fi
+rm -rf "$CHECK_HOME"
 
 # ---------- the app, packed as the release build packs it ----------
 say "Packing the app"
@@ -192,15 +202,6 @@ done
 cp BROWSER_PLAY.md "$WORK/BROWSER_PLAY.md"
 VERSION="$(git rev-parse --short HEAD)"
 finish_brew
-
-say "Checking the installed app"
-CHECK_HOME="$(mktemp -d)"
-if limited 180 env HOME="$CHECK_HOME" QT_QPA_PLATFORM=offscreen "$DEST/Contents/MacOS/chiaki" --kbm-check > "$WORK/kbm-check.txt" 2>&1; then
-	grep -E "Automatic check|Mock console" "$WORK/kbm-check.txt" || true
-else
-	echo "(the keyboard and mouse self-check did not finish here; it does not stop chiaki-ng from working. Details: $WORK/kbm-check.txt)"
-fi
-rm -rf "$CHECK_HOME"
 
 # the build folder is no longer needed; SDL, MoltenVK and Python stay for the next run
 cd "$WORK"
