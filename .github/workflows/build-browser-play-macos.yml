@@ -1,0 +1,202 @@
+name: Build chiaki-ng with browser play (macOS arm64)
+
+# chiaki-ng for the Mac with browser play, from chiaki-ng-browser-play.patch on this branch (BROWSER_PLAY.md, bridge/), checked on a real Mac
+# before it is packaged:
+#   1. the bridge's self-test (HTTP, PIN, WebRTC offers, input parsing)
+#   2. the browser tests in Google Chrome: the bridge alone, then the Qt half of chiaki-ng
+#      (BridgeHost and the browser's KbmInput) around a stand-in for the console
+#   3. the app itself, packaged as a .dmg with the two double-click helpers
+#   4. the packaged app's own bridge answering on its port (for information: a build
+#      machine has no screen or graphics card of the kind chiaki-ng expects)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [bridge]
+
+permissions:
+  contents: read
+
+jobs:
+  browser-play-macos:
+    name: chiaki-ng with browser play, macOS arm64
+    runs-on: macos-15
+    timeout-minutes: 150
+    permissions:
+      contents: write # to publish the disk image as a download (Releases)
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      # This branch carries browser play as one patch file next to this workflow: apply it,
+      # after checking it arrived exactly as made (it was pasted in through GitHub's website).
+      - name: Apply browser play (chiaki-ng-browser-play.patch)
+        run: |
+          echo "2800d795eaf41be75bef2021445aaa070ee8625483609380960386126bb4e471  chiaki-ng-browser-play.patch" | shasum -a 256 -c -
+          git apply --exclude=.github/workflows/build-browser-play-macos.yml chiaki-ng-browser-play.patch
+          git status --short | head -40
+
+      - name: Install protobuf
+        run: |
+          pip3 install --user 'protobuf>=5,<6' --break-system-packages
+
+      - name: Install brew dependencies
+        run: |
+          brew update
+          brew uninstall pkgconfig || true
+          brew install --force qt@6 ffmpeg pkgconfig opus openssl@3 cmake ninja nasm protobuf@29 speexdsp libplacebo wget python-setuptools json-c miniupnpc libevent
+          brew unlink openssl@4 || true
+
+      # ---------- 1 and 2: the bridge and its tests ----------
+      - name: Build the bridge and its tests
+        run: |
+          cmake -S bridge -B build-bridge -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DOPENSSL_ROOT_DIR="$(brew --prefix)/opt/openssl@3" \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix)/opt/openssl@3;$(brew --prefix)/opt/qt@6"
+          cmake --build build-bridge
+          ls -la build-bridge/test
+
+      - name: Self-test of the bridge
+        timeout-minutes: 5
+        run: |
+          build-bridge/test/bridge_selftest
+
+      - name: Browser tests in Google Chrome
+        timeout-minutes: 20
+        run: |
+          # a stand-in for the console's picture: 1080p60 H.264 with access unit delimiters
+          ffmpeg -hide_banner -loglevel error -f lavfi -i "testsrc2=size=1920x1080:rate=60" -t 10 \
+            -c:v libx264 -preset veryfast -tune zerolatency -profile:v main -pix_fmt yuv420p \
+            -b:v 12M -maxrate 12M -bufsize 2M \
+            -x264-params "aud=1:keyint=120:min-keyint=120:scenecut=0:bframes=0" \
+            -f h264 "$RUNNER_TEMP/test.h264"
+          mkdir -p "$RUNNER_TEMP/browser-test"
+          cp bridge/test/*.js "$RUNNER_TEMP/browser-test/"
+          cd "$RUNNER_TEMP/browser-test"
+          npm init -y > /dev/null
+          npm install --no-audit --no-fund puppeteer-core@25
+          CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+          "$CHROME" --version
+          export QT_QPA_PLATFORM=offscreen
+          status=0
+          echo "::group::the bridge alone (bridge_demo)"
+          node browser_test.js "$GITHUB_WORKSPACE/build-bridge/test/bridge_demo" "$RUNNER_TEMP/test.h264" "$CHROME" || status=1
+          echo "::endgroup::"
+          echo "::group::with chiaki-ng's BridgeHost and KbmInput (bridge_host_demo)"
+          node browser_test.js "$GITHUB_WORKSPACE/build-bridge/test/bridge_host_demo" "$RUNNER_TEMP/test.h264" "$CHROME" || status=1
+          echo "::endgroup::"
+          echo "::group::stream sessions starting and ending (host_test)"
+          node host_test.js "$GITHUB_WORKSPACE/build-bridge/test/bridge_host_demo" "$RUNNER_TEMP/test.h264" "$CHROME" || status=1
+          echo "::endgroup::"
+          exit $status
+
+      # ---------- 3: the app ----------
+      - name: Install sdl2-compat
+        run: |
+          sudo INSTALL_PREFIX=/usr/local scripts/build-sdl2-compat.sh
+          sudo cp /usr/local/lib/pkgconfig/sdl2-compat.pc /usr/local/lib/pkgconfig/sdl2.pc
+
+      - name: Configure chiaki-ng
+        run: |
+          cmake -S . -B build -G "Ninja" -DCMAKE_BUILD_TYPE=Release -DCHIAKI_ENABLE_CLI=OFF -DCHIAKI_ENABLE_STEAMDECK_NATIVE=OFF -DCHIAKI_ENABLE_BRIDGE=ON -DOPENSSL_ROOT_DIR="$(brew --prefix)/opt/openssl@3" -DOPENSSL_INCLUDE_DIR="$(brew --prefix)/opt/openssl@3/include" -DOPENSSL_CRYPTO_LIBRARY="$(brew --prefix)/opt/openssl@3/lib/libcrypto.dylib" -DOPENSSL_SSL_LIBRARY="$(brew --prefix)/opt/openssl@3/lib/libssl.dylib" -DCMAKE_PREFIX_PATH="$(brew --prefix)/opt/openssl@3;$(brew --prefix)/opt/qt@6;$(brew --prefix)/opt/protobuf@29"
+
+      - name: Build chiaki-ng
+        run: |
+          export CPATH=$(brew --prefix)/opt/ffmpeg/include
+          cmake --build build --config Release --clean-first --target chiaki
+
+      - name: Keyboard and mouse check of the built app (for information)
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          export HOME="$RUNNER_TEMP/home-kbm" && mkdir -p "$HOME"
+          QT_QPA_PLATFORM=offscreen build/gui/chiaki.app/Contents/MacOS/chiaki --kbm-check
+
+      - name: Deploy chiaki-ng
+        run: |
+          rm -rf chiaki-ng.app chiaki-ng.dmg dmg-root
+          cp -a build/gui/chiaki.app chiaki-ng.app
+          cp scripts/qtwebengine_import.qml gui/src/qml/
+          $(brew --prefix)/opt/qt@6/bin/macdeployqt chiaki-ng.app -qmldir="$PWD/gui/src/qml" -libpath=$(brew --prefix)/lib
+          mkdir -p chiaki-ng.app/Contents/Resources/vulkan/icd.d
+          wget https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-macos.tar && tar xf MoltenVK-macos.tar
+          cp MoltenVK/MoltenVK/dynamic/dylib/macOS/* chiaki-ng.app/Contents/Resources/vulkan/icd.d
+          $(brew --prefix)/opt/qt@6/bin/macdeployqt chiaki-ng.app -qmldir="$PWD/gui/src/qml" -libpath=$(brew --prefix)/lib
+          if [[ -d chiaki-ng.app/Contents/Frameworks/QtWebEngineCore.framework/Helpers/QtWebEngineProcess.app ]]
+          then
+            ln -s ../../../../../../../Frameworks chiaki-ng.app/Contents/Frameworks/QtWebEngineCore.framework/Helpers/QtWebEngineProcess.app/Contents
+          fi
+          cp /usr/local/lib/libSDL3.dylib chiaki-ng.app/Contents/MacOS/libSDL3.dylib
+          cp /usr/local/lib/libSDL2-2.0.0.dylib chiaki-ng.app/Contents/MacOS/libSDL2-2.0.0.dylib
+          install_name_tool -id @executable_path/libSDL3.dylib chiaki-ng.app/Contents/MacOS/libSDL3.dylib
+          install_name_tool -id @executable_path/libSDL2-2.0.0.dylib chiaki-ng.app/Contents/MacOS/libSDL2-2.0.0.dylib
+          install_name_tool -change /usr/local/lib/libSDL3.dylib @executable_path/libSDL3.dylib chiaki-ng.app/Contents/MacOS/libSDL2-2.0.0.dylib || true
+          install_name_tool -change @rpath/libSDL3.dylib @executable_path/libSDL3.dylib chiaki-ng.app/Contents/MacOS/libSDL2-2.0.0.dylib || true
+          install_name_tool -change /opt/homebrew/lib/libSDL3.dylib @executable_path/libSDL3.dylib chiaki-ng.app/Contents/MacOS/libSDL2-2.0.0.dylib || true
+          install_name_tool -change /usr/local/lib/libSDL2-2.0.0.dylib @executable_path/libSDL2-2.0.0.dylib chiaki-ng.app/Contents/MacOS/chiaki || true
+          install_name_tool -change @rpath/libSDL2-2.0.0.dylib @executable_path/libSDL2-2.0.0.dylib chiaki-ng.app/Contents/MacOS/chiaki || true
+          install_name_tool -change /opt/homebrew/lib/libSDL2-2.0.0.dylib @executable_path/libSDL2-2.0.0.dylib chiaki-ng.app/Contents/MacOS/chiaki || true
+          ln -s libvulkan.1.dylib chiaki-ng.app/Contents/Frameworks/vulkan
+          codesign --force --entitlements gui/entitlements.xml --deep --sign - chiaki-ng.app
+          # the disk image: the app, the two double-click helpers and the notes
+          mkdir dmg-root
+          ditto chiaki-ng.app dmg-root/chiaki-ng.app
+          ln -s /Applications dmg-root/Applications
+          cp "scripts/macos/Start chiaki-ng with browser play.command" "scripts/macos/Make a free link for another network.command" dmg-root/
+          chmod +x dmg-root/*.command
+          cp BROWSER_PLAY.md KEYBOARD_MOUSE.md dmg-root/
+          codesign --verify --deep --verbose=2 dmg-root/chiaki-ng.app
+          hdiutil create -volname "chiaki-ng" -srcfolder dmg-root chiaki-ng.dmg
+          codesign --force --entitlements gui/entitlements.xml --deep --sign - chiaki-ng.dmg
+
+      # ---------- 4: the packaged app's bridge ----------
+      - name: The packaged app's bridge answers (for information)
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          export HOME="$RUNNER_TEMP/home-app" && mkdir -p "$HOME"
+          app=chiaki-ng.app/Contents/MacOS/chiaki
+          if otool -L "$app" | grep -iE 'datachannel|juice|srtp|usrsctp'; then
+            echo "the bridge's libraries should be built into the program, not loaded from elsewhere"; exit 1
+          fi
+          "$app" --bridge --bridge-port 18099 --bridge-pin 135790 > "$RUNNER_TEMP/app.log" 2>&1 &
+          pid=$!
+          ok=0
+          for i in $(seq 1 60); do
+            if curl -sf --max-time 2 http://127.0.0.1:18099/api/status -o "$RUNNER_TEMP/status.json"; then ok=1; break; fi
+            sleep 1
+          done
+          if [ $ok = 1 ]; then
+            echo "status: $(cat "$RUNNER_TEMP/status.json")"
+            curl -s -o /dev/null -w "player page: %{http_code}, %{size_download} bytes\n" http://127.0.0.1:18099/
+            curl -s -o /dev/null -w "wrong PIN: %{http_code}\n" -X POST --data 000000 http://127.0.0.1:18099/api/session
+            curl -s -X POST --data 135790 http://127.0.0.1:18099/api/session | head -c 200; echo
+          fi
+          kill $pid 2>/dev/null || true
+          sleep 2
+          kill -9 $pid 2>/dev/null || true
+          echo "--- what chiaki-ng said about browser play ---"
+          grep -i "bridge\|browser" "$RUNNER_TEMP/app.log" || true
+          test $ok = 1
+
+      - name: Upload chiaki-ng with browser play
+        uses: actions/upload-artifact@v7
+        with:
+          name: chiaki-ng-browser-play-macos_arm64
+          path: chiaki-ng.dmg
+          if-no-files-found: error
+          retention-days: 14
+
+      # a download link that needs no GitHub account and does not expire:
+      # https://github.com/<owner>/chiaki-ng/releases/download/browser-play/chiaki-ng.dmg
+      - name: Publish the disk image as a download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=browser-play
+          gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
+          gh release create "$tag" chiaki-ng.dmg --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "chiaki-ng with browser play (Mac with an Apple chip)" \
+            --notes "Built from ${GITHUB_SHA::7} on $(date -u +%Y-%m-%d). Open chiaki-ng.dmg, drag chiaki-ng into Applications and the two helper files onto the Desktop. How to use it: BROWSER_PLAY.md."
+          echo "Download: https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/chiaki-ng.dmg"
