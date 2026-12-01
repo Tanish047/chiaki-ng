@@ -1,0 +1,75 @@
+# Codemagic (codemagic.io): a test of the one-line install for a Mac on a real Apple-chip Mac mini.
+# It runs build-on-this-mac.sh the way the friend runs it (the line from the guide, with
+# /bin/bash), then checks what it left: the app in Applications, the Desktop helpers and the
+# app's own browser-play server. Started by hand from Codemagic, on the bridge branch.
+workflows:
+  one-line-install:
+    name: One-line install on a Mac (build-on-this-mac.sh)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: latest
+      vars:
+        CHIAKI_BUILD_CI: "1"
+    scripts:
+      - name: The line from the guide
+        script: |
+          sw_vers
+          uname -m
+          df -g "$HOME" | tail -1
+          status=0
+          /bin/bash -c "$(curl -fsSL "https://raw.githubusercontent.com/Tanish047/chiaki-ng/$CM_COMMIT/build-on-this-mac.sh")" || status=$?
+          mkdir -p /tmp/chiaki-logs
+          cp "$HOME"/chiaki-ng-build/*.log "$HOME"/chiaki-ng-build/*.txt /tmp/chiaki-logs/ 2>/dev/null || true
+          exit $status
+
+      - name: What the friend gets
+        script: |
+          app=/Applications/chiaki-ng.app
+          [ -d "$app" ] || app="$HOME/Applications/chiaki-ng.app"
+          echo "app: $app"
+          test -x "$app/Contents/MacOS/chiaki"
+          codesign --verify --deep --verbose=2 "$app"
+          for h in "Start chiaki-ng with browser play.command" "Make a free link for another network.command"; do
+            test -x "$HOME/Desktop/$h"
+            echo "on the Desktop: $h"
+          done
+          test -f "$app/Contents/MacOS/libSDL3.dylib"
+          test -f "$app/Contents/MacOS/libSDL2-2.0.0.dylib"
+          if otool -L "$app/Contents/MacOS/chiaki" | grep -iE 'datachannel|juice|srtp|usrsctp'; then
+            echo "the bridge's libraries should be built into the program"; exit 1
+          fi
+          echo "--- libraries the program takes from outside the app (for information) ---"
+          otool -L "$app/Contents/MacOS/chiaki" | tail -n +2 | grep -vE '@executable_path|@rpath|@loader_path|/System/|/usr/lib/' || echo "(none)"
+          echo "--- keyboard and mouse self-check ---"
+          cat "$HOME/chiaki-ng-build/kbm-check.txt" || true
+          echo "--- left in ~/chiaki-ng-build ---"
+          du -sh "$HOME/chiaki-ng-build"/* || true
+
+      - name: The installed app's bridge answers
+        ignore_failure: true
+        script: |
+          app=/Applications/chiaki-ng.app/Contents/MacOS/chiaki
+          [ -x "$app" ] || app="$HOME/Applications/chiaki-ng.app/Contents/MacOS/chiaki"
+          tmp="$(mktemp -d)"
+          HOME="$tmp" "$app" --bridge --bridge-port 18099 --bridge-pin 135790 > "$tmp/app.log" 2>&1 &
+          pid=$!
+          ok=0
+          for _ in $(seq 1 60); do
+            if curl -sf --max-time 2 http://127.0.0.1:18099/api/status -o "$tmp/status.json"; then ok=1; break; fi
+            sleep 1
+          done
+          if [ $ok = 1 ]; then
+            echo "status: $(cat "$tmp/status.json")"
+            curl -s -o /dev/null -w "player page: %{http_code}, %{size_download} bytes\n" http://127.0.0.1:18099/
+            curl -s -o /dev/null -w "wrong PIN: %{http_code}\n" -X POST --data 000000 http://127.0.0.1:18099/api/session
+          fi
+          kill $pid 2>/dev/null || true
+          sleep 2
+          kill -9 $pid 2>/dev/null || true
+          echo "--- what chiaki-ng said about browser play ---"
+          grep -i "bridge\|browser" "$tmp/app.log" || true
+          test $ok = 1
+
+    artifacts:
+      - /tmp/chiaki-logs/*
