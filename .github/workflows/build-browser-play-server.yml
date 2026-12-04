@@ -45,6 +45,7 @@ jobs:
           curl -fsS -X POST --data "$PIN" http://127.0.0.1:8090/api/session | grep -c 'H264/90000'
           printf '%s\nh265 level-id=153;profile-id=1;tier-flag=0;tx-mode=SRST' "$PIN" | curl -fsS -X POST --data-binary @- http://127.0.0.1:8090/api/session | grep -c 'H265/90000'
           ps5-bridge show
+          test -s ~/ps5_kbm_settings.toml
           ps5-bridge check
           sudo systemctl restart ps5-bridge
           sleep 4
