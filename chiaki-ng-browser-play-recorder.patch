@@ -1,0 +1,2284 @@
+diff --git a/BROWSER_PLAY.md b/BROWSER_PLAY.md
+index 69097e5..5b083d0 100644
+--- a/BROWSER_PLAY.md
++++ b/BROWSER_PLAY.md
+@@ -118,6 +118,36 @@ browser's session. Closing the window does not stop browser play; quitting chiak
+ While a browser plays, the Mac does not go to sleep and chiaki-ng is not slowed down by App
+ Nap. The display can still turn off. Keep the Mac on power.
+ 
++## Finding where delay comes from: the session recording
++
++Every browser session is recorded; there is nothing to switch on. While a browser plays, one
++line a second goes into a table, and when the session ends a summary is written next to it.
++**Show recordings** in the browser play window opens the folder, which is
++`~/Library/Application Support/Chiaki/Chiaki/browser-play`. The newest 30 sessions are kept.
++
++- `browser_play_<date>_<time>_summary.txt`: read this first. It lists a picture's way from the
++  PS5 to the player's screen in its parts, each with its typical, bad and worst value; a
++  key's way to the PS5; what stood out (lost pictures, freezes, a relay, a slow screen and
++  so on); and the session in numbers.
++- `browser_play_<date>_<time>.csv`: the table. Numbers and Excel open it.
++
++| Columns | What they are |
++|---|---|
++| `time`, `seconds`, `stream` | the clock, the seconds since the browser joined, and 1 while a PS5 stream runs |
++| `picture_delay_ms` | the measured parts of a picture's way to the screen, added up |
++| `ps5_...` | the link from the PS5: how fast the PS5 answers (`ps5_answer_ms`, a round trip), how long a picture's packets take to come in (`ps5_collect_ms`), Mbit/s, packet loss, pictures lost and rebuilt, and the time from one picture to the next (`ps5_gap_`) |
++| `mac_...` | this Mac: a picture from receiving to sending on (`mac_pass_`), its own decoder, what went to the browser, and the browser's input with how long it waited for chiaki-ng (`mac_input_wait_`) |
++| `link_...` | the connection to the browser as the Mac sees it: whether it is relayed, and a round trip (`link_rtt_ms`; the browser's own `browser_rtt_ms` is the more exact one, and the one the summary uses) |
++| `browser_...` | the browser's own measurements, which its page sends once a second: pictures and packets, lost packets and resend requests, freezes, its buffer, decoding, the time from a picture's last packet to the screen, how often the screen is drawn, the sound, a key's round trip, and whether the page was hidden, full screen or had the mouse |
++| `events` | what the bridge said in that second, such as a keyframe request or why the session ended |
++
++The network parts are half of a measured round trip each. Two things cannot be measured from
++here and are in no column: the time the PS5 takes to draw and compress a picture, and the
++delay inside the player's screen.
++
++`CHIAKI_BRIDGE_RECORD=0` switches the recording off, and `CHIAKI_BRIDGE_RECORD_DIR` names
++another folder for it.
++
+ ## Settings for playing from another network
+ 
+ The browser gets the stream exactly as the PS5 sends it, so chiaki-ng's stream settings decide
+@@ -148,6 +178,6 @@ Mac's upload can carry with room to spare (10 to 15 Mbit/s is a good start).
+ 
+ `bridge/test` has the checks this was built with: `bridge_selftest` (no browser), and
+ `browser_test.js` and `host_test.js`, which play in a real Chrome against stand-ins for the
+-console. `bridge_demo` is the bridge alone; `bridge_host_demo` adds chiaki-ng's own
++console; `host_test.js` also reads the recording of its sessions. `bridge_demo` is the bridge alone; `bridge_host_demo` adds chiaki-ng's own
+ `BridgeHost` and `KbmInput`. The workflow `build-browser-play-macos.yml` runs them on a Mac
+ before it builds the app.
+diff --git a/bridge/include/chiaki-bridge/bridge.h b/bridge/include/chiaki-bridge/bridge.h
+index 97c7cac..2c57deb 100644
+--- a/bridge/include/chiaki-bridge/bridge.h
++++ b/bridge/include/chiaki-bridge/bridge.h
+@@ -26,6 +26,7 @@
+ #include <functional>
+ #include <memory>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ namespace chiaki_bridge
+@@ -115,6 +116,29 @@ struct Stats
+ 	int wrong_pins = 0;
+ };
+ 
++/// What happened since the last Bridge::TakeInterval: one line of a session's recording.
++/// Times are -1 when there was nothing to measure.
++struct Interval
++{
++	double seconds = 0.0;           // how long this interval was
++	uint32_t frames_in = 0;         // pictures the stream handed over
++	uint32_t frames_out = 0;        // of those, sent on to the browser
++	uint64_t bytes_out = 0;
++	uint32_t keyframes = 0;
++	uint32_t frames_skipped = 0;    // held back while the browser waited for a keyframe
++	uint32_t keyframe_requests = 0;
++	uint32_t audio_packets = 0;
++	uint32_t input_messages = 0;
++	double gap_avg_ms = -1.0;       // from one picture arriving from the stream to the next
++	double gap_max_ms = -1.0;
++	double handle_avg_ms = -1.0;    // a picture inside the bridge, from arriving to being sent
++	double handle_max_ms = -1.0;
++};
++
++/// One report of the page's own measurements (it sends one a second while it plays): names
++/// and numbers, see the table in bridge/web/player.html.
++typedef std::vector<std::pair<std::string, double>> ViewerReport;
++
+ class Bridge
+ {
+ 	public:
+@@ -149,6 +173,10 @@ class Bridge
+ 		void DisconnectViewer();
+ 
+ 		Stats GetStats() const;
++		/// For the one caller that records sessions: the measurements since its last call.
++		Interval TakeInterval();
++		/// The page's reports that came since the last call, oldest first. Only the last 8 are kept.
++		std::vector<ViewerReport> TakeViewerReports();
+ 
+ 		struct Impl;
+ 
+diff --git a/bridge/src/bridge.cpp b/bridge/src/bridge.cpp
+index fbb3f2c..e4e6686 100644
+--- a/bridge/src/bridge.cpp
++++ b/bridge/src/bridge.cpp
+@@ -401,6 +401,30 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+ 	std::atomic<uint64_t> keyframe_requests { 0 }, audio_packets { 0 }, input_messages { 0 };
+ 	std::atomic<int64_t> last_input_ms { 0 };
+ 
++	// for a session's recording (TakeInterval): what the totals were at the last call, and
++	// the times measured since
++	std::atomic<uint64_t> video_in { 0 };
++	std::mutex interval_mutex;
++	Clock::time_point interval_start = Clock::now();
++	Clock::time_point last_in;
++	bool have_last_in = false;
++	double gap_sum_ms = 0.0, gap_max_ms = 0.0, handle_sum_ms = 0.0, handle_max_ms = 0.0;
++	uint32_t gap_count = 0, handle_count = 0;
++	uint64_t taken_in = 0, taken_frames = 0, taken_bytes = 0, taken_keyframes = 0, taken_skipped = 0;
++	uint64_t taken_requests = 0, taken_audio = 0, taken_input = 0;
++
++	// the page's reports about its side that nobody has taken yet
++	std::mutex report_mutex;
++	std::vector<ViewerReport> reports;
++	int64_t report_ms = 0;
++
++	void ForgetReports()
++	{
++		std::lock_guard<std::mutex> lock(report_mutex);
++		reports.clear();
++		report_ms = 0;
++	}
++
+ 	// ----- callbacks -----
+ 	void Log(const std::string &text)
+ 	{
+@@ -477,6 +501,25 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+ 		if(v->gone.load() || CurrentViewer() != v)
+ 			return;
+ 		v->last_message_ms = NowMs();
++		if(message.size() > 1 && message[0] == 't' && message[1] == ' ')
++		{
++			// the page's own measurements: kept for whoever records the session. At most five
++			// a second are taken, and the oldest goes when eight wait.
++			ViewerReport values;
++			if(from_control && ParseReport(message, &values))
++			{
++				const int64_t now = NowMs();
++				std::lock_guard<std::mutex> lock(report_mutex);
++				if(now - report_ms >= 200)
++				{
++					if(reports.size() >= 8)
++						reports.erase(reports.begin());
++					reports.push_back(std::move(values));
++					report_ms = now;
++				}
++			}
++			return;
++		}
+ 		MessageKind kind;
+ 		InputEvent event;
+ 		std::string token;
+@@ -570,6 +613,7 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+ 			if(viewer == v)
+ 				viewer.reset();
+ 		}
++		ForgetReports(); // they described the session that just ended
+ 		ReleaseHeld(v, why);
+ 		if(v->connected.exchange(false))
+ 			EmitViewer(false, std::string());
+@@ -1078,6 +1122,22 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+ 			}
+ 			return;
+ 		}
++		// a picture from the stream: when it came, and how long after the one before
++		const Clock::time_point arrived = Clock::now();
++		video_in++;
++		{
++			std::lock_guard<std::mutex> lock(interval_mutex);
++			if(have_last_in)
++			{
++				const double gap = std::chrono::duration<double, std::milli>(arrived - last_in).count();
++				gap_sum_ms += gap;
++				gap_count++;
++				if(gap > gap_max_ms)
++					gap_max_ms = gap;
++			}
++			last_in = arrived;
++			have_last_in = true;
++		}
+ 		auto v = CurrentViewer();
+ 		if(!v || !v->video_open.load() || !v->answered.load())
+ 			return;
+@@ -1117,6 +1177,14 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+ 		}
+ 		video_frames++;
+ 		video_bytes += header_bytes + size;
++		{
++			const double handled = std::chrono::duration<double, std::milli>(Clock::now() - arrived).count();
++			std::lock_guard<std::mutex> lock(interval_mutex);
++			handle_sum_ms += handled;
++			handle_count++;
++			if(handled > handle_max_ms)
++				handle_max_ms = handled;
++		}
+ 	}
+ 
+ 	void SendAudio(const uint8_t *data, size_t size)
+@@ -1261,6 +1329,12 @@ std::vector<std::string> Bridge::LocalUrls() const
+ void Bridge::SetStreamAttached(bool attached)
+ {
+ 	const bool was = d->stream.exchange(attached);
++	if(attached != was)
++	{
++		// the time between two streams is not a gap between two pictures
++		std::lock_guard<std::mutex> lock(d->interval_mutex);
++		d->have_last_in = false;
++	}
+ 	if(attached && !was)
+ 	{
+ 		{
+@@ -1320,6 +1394,55 @@ void Bridge::DisconnectViewer()
+ 		d->CloseViewer(v, "it was disconnected on this computer", "local");
+ }
+ 
++Interval Bridge::TakeInterval()
++{
++	Interval i;
++	const uint64_t in = d->video_in.load(), frames = d->video_frames.load(), bytes = d->video_bytes.load();
++	const uint64_t keys = d->keyframes.load(), skipped = d->frames_skipped.load(), requests = d->keyframe_requests.load();
++	const uint64_t audio = d->audio_packets.load(), input = d->input_messages.load();
++	std::lock_guard<std::mutex> lock(d->interval_mutex);
++	const Clock::time_point now = Clock::now();
++	i.seconds = std::chrono::duration<double>(now - d->interval_start).count();
++	d->interval_start = now;
++	i.frames_in = static_cast<uint32_t>(in - d->taken_in);
++	i.frames_out = static_cast<uint32_t>(frames - d->taken_frames);
++	i.bytes_out = bytes - d->taken_bytes;
++	i.keyframes = static_cast<uint32_t>(keys - d->taken_keyframes);
++	i.frames_skipped = static_cast<uint32_t>(skipped - d->taken_skipped);
++	i.keyframe_requests = static_cast<uint32_t>(requests - d->taken_requests);
++	i.audio_packets = static_cast<uint32_t>(audio - d->taken_audio);
++	i.input_messages = static_cast<uint32_t>(input - d->taken_input);
++	d->taken_in = in;
++	d->taken_frames = frames;
++	d->taken_bytes = bytes;
++	d->taken_keyframes = keys;
++	d->taken_skipped = skipped;
++	d->taken_requests = requests;
++	d->taken_audio = audio;
++	d->taken_input = input;
++	if(d->gap_count)
++	{
++		i.gap_avg_ms = d->gap_sum_ms / d->gap_count;
++		i.gap_max_ms = d->gap_max_ms;
++	}
++	if(d->handle_count)
++	{
++		i.handle_avg_ms = d->handle_sum_ms / d->handle_count;
++		i.handle_max_ms = d->handle_max_ms;
++	}
++	d->gap_sum_ms = d->gap_max_ms = d->handle_sum_ms = d->handle_max_ms = 0.0;
++	d->gap_count = d->handle_count = 0;
++	return i;
++}
++
++std::vector<ViewerReport> Bridge::TakeViewerReports()
++{
++	std::vector<ViewerReport> taken;
++	std::lock_guard<std::mutex> lock(d->report_mutex);
++	taken.swap(d->reports);
++	return taken;
++}
++
+ Stats Bridge::GetStats() const
+ {
+ 	Stats s;
+diff --git a/bridge/src/input.cpp b/bridge/src/input.cpp
+index 53fadae..f01e750 100644
+--- a/bridge/src/input.cpp
++++ b/bridge/src/input.cpp
+@@ -143,6 +143,44 @@ std::string MouseButtonName(int button)
+ 	}
+ }
+ 
++bool ParseReport(const std::string &message, std::vector<std::pair<std::string, double>> *values)
++{
++	values->clear();
++	if(message.size() < 3 || message.size() > MAX_REPORT || message[0] != 't' || message[1] != ' ')
++		return false;
++	std::vector<std::pair<std::string, double>> out;
++	size_t pos = 2;
++	while(pos < message.size())
++	{
++		size_t end = message.find(' ', pos);
++		if(end == std::string::npos)
++			end = message.size();
++		if(end == pos)
++			return false; // two spaces, or one at the end
++		const std::string word = message.substr(pos, end - pos);
++		const size_t eq = word.find('=');
++		if(eq == std::string::npos || eq == 0 || eq > 12)
++			return false;
++		for(size_t i = 0; i < eq; i++)
++		{
++			const char c = word[i];
++			if(!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'))
++				return false;
++		}
++		double v = 0;
++		if(!ParseNumber(word.substr(eq + 1), 1e12, &v))
++			return false;
++		if(out.size() >= MAX_REPORT_VALUES)
++			return false;
++		out.emplace_back(word.substr(0, eq), v);
++		pos = end + 1;
++	}
++	if(out.empty() || message.back() == ' ')
++		return false;
++	*values = std::move(out);
++	return true;
++}
++
+ bool ParseMessage(const std::string &message, MessageKind *kind, InputEvent *event, std::string *token)
+ {
+ 	if(message.empty() || message.size() > MAX_MESSAGE)
+diff --git a/bridge/src/input.h b/bridge/src/input.h
+index 6502a02..62663b5 100644
+--- a/bridge/src/input.h
++++ b/bridge/src/input.h
+@@ -13,6 +13,7 @@
+ //   r            let go of everything
+ //   h            heartbeat (nothing else changed)
+ //   p <token>    ping; answered with "q <token>"
++//   t <name>=<number> ...   the page's own measurements, once a second (ParseReport)
+ 
+ #ifndef CHIAKI_BRIDGE_INPUT_H
+ #define CHIAKI_BRIDGE_INPUT_H
+@@ -20,6 +21,8 @@
+ #include "chiaki-bridge/bridge.h"
+ 
+ #include <string>
++#include <utility>
++#include <vector>
+ 
+ namespace chiaki_bridge
+ {
+@@ -37,6 +40,13 @@ const size_t MAX_MESSAGE = 96;
+ /// false for anything malformed, too long or naming an unknown key or button.
+ bool ParseMessage(const std::string &message, MessageKind *kind, InputEvent *event, std::string *token);
+ 
++/// Longest report accepted, in bytes, and the most values taken from one.
++const size_t MAX_REPORT = 800;
++const size_t MAX_REPORT_VALUES = 48;
++/// The page's report "t fps=60 buf=12.5 rtt=38": names of up to 12 characters (a-z, 0-9, _),
++/// each with a plain number. false, and nothing in *values, for anything else.
++bool ParseReport(const std::string &message, std::vector<std::pair<std::string, double>> *values);
++
+ /// "KeyW" -> "w", "ShiftLeft" -> "left shift", "Numpad5" -> "[5]". Empty when unknown.
+ std::string KeyNameFromCode(const std::string &code);
+ /// 0 -> "mouse_left", 1 -> "mouse_middle", 2 -> "mouse_right", 3 -> "mouse_x1", 4 -> "mouse_x2".
+diff --git a/bridge/test/CMakeLists.txt b/bridge/test/CMakeLists.txt
+index 4b9f4d7..9ace6a9 100644
+--- a/bridge/test/CMakeLists.txt
++++ b/bridge/test/CMakeLists.txt
+@@ -33,6 +33,8 @@ if(Qt6Widgets_FOUND AND BRIDGE_TEST_OPUS_FOUND AND EXISTS ${KBMCORE_DIR}/src/bri
+ 		host/streamsession.h
+ 		${KBMCORE_DIR}/include/bridgehost.h
+ 		${KBMCORE_DIR}/src/bridgehost.cpp
++		${KBMCORE_DIR}/include/bridgerecorder.h
++		${KBMCORE_DIR}/src/bridgerecorder.cpp
+ 		${KBMCORE_DIR}/include/kbminput.h
+ 		${KBMCORE_DIR}/src/kbminput.cpp
+ 		${KBMCORE_DIR}/src/kbmcore.cpp
+diff --git a/bridge/test/bridge_demo.cpp b/bridge/test/bridge_demo.cpp
+index 2498f5f..96e901e 100644
+--- a/bridge/test/bridge_demo.cpp
++++ b/bridge/test/bridge_demo.cpp
+@@ -340,6 +340,25 @@ int main(int argc, char **argv)
+ 				(unsigned long long)s.keyframe_requests, (unsigned long long)s.audio_packets,
+ 				(unsigned long long)s.input_messages, Escape(s.video_codec).c_str());
+ 			Out(line);
++			// what a recording of the session reads once a second
++			const Interval iv = bridge.TakeInterval();
++			std::snprintf(line, sizeof(line),
++				"{\"interval\":1,\"seconds\":%.3f,\"frames_in\":%u,\"frames_out\":%u,\"bytes_out\":%llu,\"inputs\":%u,"
++				"\"gap_avg\":%.3f,\"gap_max\":%.3f,\"handle_avg\":%.3f,\"handle_max\":%.3f}",
++				iv.seconds, iv.frames_in, iv.frames_out, (unsigned long long)iv.bytes_out, iv.input_messages,
++				iv.gap_avg_ms, iv.gap_max_ms, iv.handle_avg_ms, iv.handle_max_ms);
++			Out(line);
++			for(const ViewerReport &report : bridge.TakeViewerReports())
++			{
++				std::string text = "{\"report\":1";
++				for(const auto &value : report)
++				{
++					char number[48];
++					std::snprintf(number, sizeof(number), "%.3f", value.second);
++					text += ",\"" + Escape(value.first) + "\":" + number;
++				}
++				Out(text + "}");
++			}
+ 		}
+ 	});
+ 
+diff --git a/bridge/test/bridge_selftest.cpp b/bridge/test/bridge_selftest.cpp
+index 472a134..1521dca 100644
+--- a/bridge/test/bridge_selftest.cpp
++++ b/bridge/test/bridge_selftest.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <atomic>
+ #include <chrono>
++#include <cmath>
+ #include <cstdio>
+ #include <cstring>
+ #include <random>
+@@ -184,6 +185,67 @@ static void TestInput()
+ 	}
+ 	CHECK(!ParseMessage(std::string(MAX_MESSAGE + 1, 'h'), &kind, &e, &token));
+ 
++	// the page's report of its own measurements
++	std::vector<std::pair<std::string, double>> values;
++	CHECK(ParseReport("t fps=60 buf=12.5 lost=-2 hw=1", &values) && values.size() == 4
++		&& values[0].first == "fps" && values[0].second == 60 && values[1].first == "buf" && values[1].second == 12.5
++		&& values[2].second == -2 && values[3].first == "hw");
++	CHECK(ParseReport("t a_1=0", &values) && values.size() == 1 && values[0].first == "a_1" && values[0].second == 0);
++	CHECK(ParseReport("t abcdefghijkl=3", &values) && values.size() == 1);
++	const char *bad_reports[] = { "", "t", "t ", "t  fps=60", "t fps=60 ", "t fps=60  buf=1", "t fps", "t =60", "t fps=", "t fps=a",
++		"t fps=1e3", "t fps=nan", "t fps=inf", "t Fps=60", "t f-s=60", "t fps=60=1", "t abcdefghijklm=3", "t fps=1..2",
++		"t fps=99999999999999", "T fps=60", "tfps=60", "x fps=60", "t fps=\"1\"", "t <b>=1", "t fps=12345678901234567" };
++	for(const char *m : bad_reports)
++	{
++		values.assign(1, std::make_pair(std::string("stale"), 1.0));
++		const bool ok = ParseReport(m, &values);
++		if(ok || !values.empty())
++			std::printf("FAIL accepted bad report '%s'\n", m);
++		g_checks++;
++		if(ok || !values.empty())
++			g_failed++;
++	}
++	{
++		// as many values as fit are taken; one more, or one byte more, and nothing is
++		std::string full = "t";
++		for(size_t i = 0; i < MAX_REPORT_VALUES; i++)
++			full += " k" + std::to_string(i) + "=" + std::to_string(i);
++		CHECK(full.size() <= MAX_REPORT && ParseReport(full, &values) && values.size() == MAX_REPORT_VALUES && values.back().second == MAX_REPORT_VALUES - 1);
++		CHECK(!ParseReport(full + " one=1", &values) && values.empty());
++		// the longest names and numbers: 26 of them fit in a report, 27 are too long for one
++		std::string long_report = "t";
++		for(int i = 0; i < 26; i++)
++			long_report += " abcdefghijkl=1234567890.12345";
++		CHECK(long_report.size() <= MAX_REPORT && ParseReport(long_report, &values) && values.size() == 26 && values[25].second == 1234567890.12345);
++		long_report += " abcdefghijkl=1234567890.12345";
++		CHECK(long_report.size() > MAX_REPORT && !ParseReport(long_report, &values) && values.empty());
++		// random text never crashes and is never taken half
++		std::mt19937 report_rng(7);
++		const std::string report_alphabet = "t =abz019_.-";
++		int taken = 0, wrong = 0;
++		for(int i = 0; i < 200000; i++)
++		{
++			std::string m(report_rng() % 24, ' ');
++			for(auto &c : m)
++				c = report_alphabet[report_rng() % report_alphabet.size()];
++			if(ParseReport(m, &values))
++			{
++				taken++;
++				if(values.empty() || values.size() > MAX_REPORT_VALUES)
++					wrong++;
++				for(const auto &v : values)
++				{
++					if(v.first.empty() || v.first.size() > 12 || !std::isfinite(v.second))
++						wrong++;
++				}
++			}
++			else if(!values.empty())
++				wrong++;
++		}
++		CHECK(wrong == 0);
++		std::printf("  random reports taken: %d of 200000\n", taken);
++	}
++
+ 	// random text: never crashes, and anything accepted is well formed
+ 	std::mt19937 rng(11);
+ 	const std::string alphabet = "kdubmwrhp -0123456789.KeyWShiftLeft";
+@@ -311,6 +373,26 @@ static void TestApi()
+ 	bridge.PushVideoSample(nullptr, 0);
+ 	Stats s = bridge.GetStats();
+ 	CHECK(s.running && s.stream && !s.viewer && s.video_frames == 0 && s.audio_packets == 0);
++	// for a recording: the picture counted as having come in although no browser took it
++	Interval iv = bridge.TakeInterval();
++	CHECK(iv.seconds > 0 && iv.frames_in == 1 && iv.frames_out == 0 && iv.bytes_out == 0 && iv.gap_avg_ms < 0 && iv.handle_avg_ms < 0);
++	bridge.PushVideoSample(idr.data(), idr.size());
++	std::this_thread::sleep_for(std::chrono::milliseconds(30));
++	bridge.PushVideoSample(idr.data(), idr.size());
++	iv = bridge.TakeInterval();
++	// two gaps: a short one after the picture before, and the 30 ms slept here
++	CHECK(iv.frames_in == 2 && iv.gap_max_ms >= 25 && iv.gap_max_ms < 5000 && iv.gap_avg_ms >= 12 && iv.gap_avg_ms <= iv.gap_max_ms);
++	iv = bridge.TakeInterval();
++	CHECK(iv.frames_in == 0 && iv.gap_avg_ms < 0 && iv.gap_max_ms < 0);
++	// a pause between two streams is not a gap between two pictures
++	bridge.SetStreamAttached(false);
++	std::this_thread::sleep_for(std::chrono::milliseconds(30));
++	bridge.SetStreamAttached(true);
++	bridge.PushVideoSample(header.data(), header.size());
++	bridge.PushVideoSample(idr.data(), idr.size());
++	iv = bridge.TakeInterval();
++	CHECK(iv.frames_in == 1 && iv.gap_avg_ms < 0);
++	CHECK(bridge.TakeViewerReports().empty());
+ 	auto status2 = client.Get("/api/status");
+ 	CHECK(status2 && status2->body == "{\"stream\":true,\"viewer\":false}");
+ 
+diff --git a/bridge/test/browser_test.js b/bridge/test/browser_test.js
+index 5565380..8c8bb4f 100644
+--- a/bridge/test/browser_test.js
++++ b/bridge/test/browser_test.js
+@@ -7,6 +7,9 @@
+ 
+ 'use strict';
+ const { spawn } = require('child_process');
++const fs = require('fs');
++const os = require('os');
++const path = require('path');
+ const readline = require('readline');
+ const puppeteer = require('puppeteer-core');
+ 
+@@ -26,7 +29,13 @@ function check(ok, what, detail) {
+ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+ 
+ // ---------- the demo server and what it prints ----------
+-const demo = spawn(demoPath, ['--h264', h264Path, '--port', String(PORT), '--pin', PIN], { stdio: ['pipe', 'pipe', 'pipe'] });
++// bridge_host_demo records its browser sessions as chiaki-ng does (host_test.js reads such a
++// recording); here they go to a folder that is thrown away. bridge_demo prints the same
++// measurements instead, for the checks below.
++const hostDemo = /bridge_host_demo/.test(path.basename(demoPath));
++const recordDir = fs.mkdtempSync(path.join(os.tmpdir(), 'browser-play-recordings-'));
++const demo = spawn(demoPath, ['--h264', h264Path, '--port', String(PORT), '--pin', PIN],
++	{ stdio: ['pipe', 'pipe', 'pipe'], env: Object.assign({}, process.env, { CHIAKI_BRIDGE_RECORD_DIR: recordDir }) });
+ const lines = [];
+ let lastState = { buttons: 0, l2: 0, r2: 0, lx: 0, ly: 0, rx: 0, ry: 0, held: [] };
+ let lastStats = null;
+@@ -109,6 +118,34 @@ const BTN_CROSS = 1, BTN_SQUARE = 4;
+ 	check(viewerEvents.length === 1, 'bridge saw the browser join');
+ 	check(lastStats && lastStats.keyframes >= 1, 'a keyframe started the picture', lastStats && ('keyframes ' + lastStats.keyframes + ', skipped ' + lastStats.skipped));
+ 
++	// ---------- what a recording of the session reads once a second ----------
++	if (hostDemo) console.log('INFO the page\'s reports and the bridge\'s timing go into this demo\'s recording: host_test.js checks them');
++	const report = hostDemo ? null : await waitFor(() => lines.filter((l) => l.report && l.fps >= 50 && l.disp != null && l.buf != null && l.keys != null).slice(-1)[0], 8000);
++	const reportKeys = report ? Object.keys(report).filter((k) => k[0] !== '_' && k !== 'report') : [];
++	if (!hostDemo) check(!!report, 'the page reports its own measurements to the bridge', reportKeys.length + ' values');
++	if (report) {
++		check(report.w === 1920 && report.h === 1080 && report.dec >= 50 && report.recv > 50 && report.mbps > 0.1,
++			'the report has the picture and its packets', report.dec + ' pictures in ' + report.recv + ' packets, ' + report.mbps + ' Mbit/s');
++		check(report.rtt >= 0 && report.rtt < 100 && report.keys >= 0 && report.keys < 100,
++			'the round trips of the network and of a key', 'network ' + report.rtt + ' ms, key ' + report.keys + ' ms');
++		check(report.disp > 0 && report.disp < 200 && report.dispx >= report.disp && report.decms >= 0 && report.buf >= 0,
++			'a picture\'s way to the screen', 'buffer ' + report.buf + ' ms, decode ' + report.decms + ' ms, last packet to screen ' + report.disp + ' ms');
++		check(report.hz > 20 && report.shown >= 20 && report.hid === 0 && report.fs === 0 && report.lock === 0,
++			'the screen and the page\'s state', report.hz + ' drawings and ' + report.shown + ' pictures shown a second');
++		check(report.apk > 20 && report.alost === 0, 'and the sound', report.apk + ' packets');
++	}
++	if (!hostDemo) {
++		const reportsNow = lines.filter((l) => l.report).length;
++		await sleep(3100);
++		const reportsLater = lines.filter((l) => l.report).length;
++		check(reportsLater - reportsNow >= 2 && reportsLater - reportsNow <= 4, 'one report a second', (reportsLater - reportsNow) + ' in 3 s');
++		const iv = lines.filter((l) => l.interval && l.frames_out >= 50).slice(-1)[0];
++		check(iv && iv.frames_in >= 50 && iv.gap_avg > 10 && iv.gap_avg < 25 && iv.gap_max >= iv.gap_avg
++			&& iv.handle_avg >= 0 && iv.handle_avg < 5 && iv.handle_max >= iv.handle_avg && iv.bytes_out > 10000,
++			'the bridge times every picture: from one to the next, and through the bridge',
++			iv && (iv.frames_in + ' pictures, ' + iv.gap_avg + ' ms apart (longest ' + iv.gap_max + '), ' + iv.handle_avg + ' ms inside (longest ' + iv.handle_max + ')'));
++	}
++
+ 	// ---------- capture the mouse ----------
+ 	await page.mouse.click(800, 500);
+ 	const locked = await page.waitForFunction(() => window.__bridge.locked, { timeout: 3000 }).then(() => true).catch(() => false);
+@@ -239,6 +276,7 @@ const BTN_CROSS = 1, BTN_SQUARE = 4;
+ 	demo.stdin.write('stop\n');
+ 	await waitFor(() => events.find((e) => e.event === 'stopped'), 5000);
+ 	check(!!events.find((e) => e.event === 'stopped'), 'the bridge stops cleanly');
++	try { fs.rmSync(recordDir, { recursive: true, force: true }); } catch (e) {}
+ 	console.log(`${passes} passed, ${failures} failed`);
+ 	if (failures) console.log('--- demo stderr (last lines) ---\n' + stderr.split('\n').slice(-25).join('\n'));
+ 	process.exit(failures);
+diff --git a/bridge/test/host/host_demo.cpp b/bridge/test/host/host_demo.cpp
+index 681e139..3ed9dc5 100644
+--- a/bridge/test/host/host_demo.cpp
++++ b/bridge/test/host/host_demo.cpp
+@@ -105,6 +105,27 @@ StreamSession::~StreamSession()
+ 		bridge->Detach(this);
+ }
+ 
++BridgeLinkSample StreamSession::BridgeTakeLinkSample()
++{
++	BridgeLinkSample s;
++	s.frames_recovered = 0;
++	s.frames_lost = 0;
++	s.decode_avg_ms = 1.5;
++	s.decode_max_ms = 2.5;
++	s.answer_ms = 4.0;
++	s.collect_ms = 3.0;
++	s.bitrate_mbps = 12.0;
++	s.packet_loss = 0.0;
++	s.connect_rtt_ms = 3.0;
++	s.mtu_in = 1454;
++	s.mtu_out = 1454;
++	s.width = 1920;
++	s.height = 1080;
++	s.fps = 60;
++	s.bitrate_kbps = 15000;
++	return s;
++}
++
+ void StreamSession::BridgeRequestKeyframe()
+ {
+ 	keyframe_requests++;
+diff --git a/bridge/test/host/streamsession.h b/bridge/test/host/streamsession.h
+index 8ba148b..811f058 100644
+--- a/bridge/test/host/streamsession.h
++++ b/bridge/test/host/streamsession.h
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
+ 
+-// Test stand-in for gui/include/streamsession.h, used only by bridge_host_demo: the two
++// Test stand-in for gui/include/streamsession.h, used only by bridge_host_demo: the three
+ // things BridgeHost needs from a stream session, without a console behind them.
+ 
+ #ifndef CHIAKI_STREAMSESSION_H
+@@ -11,6 +11,7 @@
+ #include <atomic>
+ 
+ class KbmInput;
++struct BridgeLinkSample;
+ 
+ class StreamSession : public QObject
+ {
+@@ -23,6 +24,8 @@ class StreamSession : public QObject
+ 		KbmInput *GetRemoteKbm() const { return kbm_remote; }
+ 		/// Called on the bridge's threads, as in chiaki-ng: the "console" answers with a keyframe.
+ 		void BridgeRequestKeyframe();
++		/// For the session's recording: a link to the "console" with the same values every second.
++		BridgeLinkSample BridgeTakeLinkSample();
+ 
+ 		std::atomic<bool> keyframe_wanted { false };
+ 		std::atomic<int> keyframe_requests { 0 };
+diff --git a/bridge/test/host_test.js b/bridge/test/host_test.js
+index 50529a2..0592355 100644
+--- a/bridge/test/host_test.js
++++ b/bridge/test/host_test.js
+@@ -1,6 +1,7 @@
+ // Checks the Qt half of browser play against bridge_host_demo: a stream session that starts
+ // after the browser has connected, ends while keys are held and starts again, the keys that
+-// belong to the computer next to the PS5 (F2, F10), and Caps Lock from a Mac browser.
++// belong to the computer next to the PS5 (F2, F10), Caps Lock from a Mac browser, and the
++// recording of each browser session: its table and its summary.
+ //
+ //   node host_test.js <bridge_host_demo> <file.h264> <chrome>
+ //
+@@ -8,6 +9,9 @@
+ 
+ 'use strict';
+ const { spawn } = require('child_process');
++const fs = require('fs');
++const os = require('os');
++const path = require('path');
+ const readline = require('readline');
+ const puppeteer = require('puppeteer-core');
+ 
+@@ -22,8 +26,9 @@ function check(ok, what, detail) {
+ }
+ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+ 
++const recordDir = fs.mkdtempSync(path.join(os.tmpdir(), 'browser-play-recordings-'));
+ const demo = spawn(demoPath, ['--h264', h264Path, '--port', String(PORT), '--pin', PIN, '--no-session'],
+-	{ stdio: ['pipe', 'pipe', 'pipe'], env: Object.assign({}, process.env, { QT_QPA_PLATFORM: 'offscreen' }) });
++	{ stdio: ['pipe', 'pipe', 'pipe'], env: Object.assign({}, process.env, { QT_QPA_PLATFORM: 'offscreen', CHIAKI_BRIDGE_RECORD_DIR: recordDir }) });
+ const lines = [];
+ const events = [];
+ let lastState = { buttons: 0, l2: 0, r2: 0, lx: 0, ly: 0, rx: 0, ry: 0, held: [] };
+@@ -52,6 +57,35 @@ const count = (name) => events.filter((e) => e.event === name).length;
+ const statesSince = (t) => lines.filter((l) => l.state && l._at >= t);
+ const frames = (page) => page.evaluate(() => (window.__bridge.last && window.__bridge.last.framesDecoded) || 0);
+ 
++// one line of a recording's table: commas, and quotes around the text of the last column
++function cells(line) {
++	const out = [];
++	let cur = '', quoted = false;
++	for (let i = 0; i < line.length; i++) {
++		const c = line[i];
++		if (quoted) {
++			if (c === '"' && line[i + 1] === '"') { cur += '"'; i++; }
++			else if (c === '"') quoted = false;
++			else cur += c;
++		} else if (c === '"') quoted = true;
++		else if (c === ',') { out.push(cur); cur = ''; }
++		else cur += c;
++	}
++	out.push(cur);
++	return out;
++}
++function readTable(file) {
++	const text = fs.readFileSync(file, 'utf8').split('\n').filter((l) => l.length);
++	const head = cells(text[0]);
++	const rows = text.slice(1).map((l) => {
++		const c = cells(l), row = { _cells: c.length };
++		head.forEach((h, i) => { row[h] = c[i] === undefined ? '' : c[i]; });
++		return row;
++	});
++	return { head, rows };
++}
++const num = (row, name) => row[name] === '' || row[name] === undefined ? null : Number(row[name]);
++
+ (async () => {
+ 	await waitFor(() => count('ready'), 5000);
+ 	check(count('ready') === 1, 'bridge_host_demo started without a stream session');
+@@ -127,6 +161,7 @@ const frames = (page) => page.evaluate(() => (window.__bridge.last && window.__b
+ 	await page.keyboard.up('KeyD');
+ 	await waitFor(() => lastState.lx === 0, 1500);
+ 	check(lastState.lx === 0, 'and lets go');
++	await sleep(4000); // a few seconds of plain play, for the session's recording
+ 
+ 	// ---------- F2 and F10 belong to the computer next to the PS5 ----------
+ 	const inputsBefore = count('input');
+@@ -179,6 +214,85 @@ const frames = (page) => page.evaluate(() => (window.__bridge.last && window.__b
+ 	check(count('stopped') === 1, 'chiaki-ng quits cleanly with the bridge on');
+ 	await waitFor(() => exited, 3000);
+ 	check(exited && exited.code === 0, 'exit code 0', JSON.stringify(exited));
++
++	// ---------- the recordings of the two browser sessions ----------
++	const files = fs.readdirSync(recordDir).sort();
++	const tables = files.filter((f) => /^browser_play_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d(_\d+)?\.csv$/.test(f));
++	const summaries = files.filter((f) => /_summary\.txt$/.test(f));
++	check(tables.length === 2 && summaries.length === 2 && files.length === 4, 'each browser session left a table and a summary', files.join(', '));
++	if (tables.length === 2 && summaries.length === 2) {
++		const first = readTable(path.join(recordDir, tables[0]));
++		const rows = first.rows;
++		check(first.head[0] === 'time' && first.head[first.head.length - 1] === 'events' && first.head.length > 50
++			&& ['picture_delay_ms', 'ps5_answer_ms', 'ps5_collect_ms', 'mac_pass_avg_ms', 'mac_input_wait_max_ms', 'link_rtt_ms', 'browser_to_screen_ms', 'browser_key_round_trip_ms']
++				.every((n) => first.head.includes(n)),
++			'the table names its columns', first.head.length + ' columns');
++		check(rows.length >= 8, 'a line for every second of the session', rows.length + ' lines');
++		check(rows.every((r) => r._cells === first.head.length), 'every line has all its columns');
++		const secs = rows.map((r) => num(r, 'seconds'));
++		const steps = secs.slice(1, -1).map((s, i) => s - secs[i]);
++		// a line waits for the page's report of that second, and a busy computer can make one late
++		const middle = steps.slice().sort((a, b) => a - b)[Math.floor(steps.length / 2)];
++		check(steps.length > 5 && middle > 0.9 && middle < 1.1 && steps.every((d) => d > 0.45 && d < 1.65), 'the lines are a second apart', steps.map((d) => d.toFixed(1)).join(' '));
++		check(rows.some((r) => r.stream === '0') && rows.some((r) => r.stream === '1'), 'it shows when the stream was there and when not');
++		const noStream = rows.filter((r) => r.stream === '0');
++		check(noStream.every((r) => r.ps5_answer_ms === '' && r.picture_delay_ms === ''), 'no PS5 values while there is no stream');
++		const playing = rows.filter((r) => r.stream === '1' && num(r, 'browser_fps') >= 50 && num(r, 'mac_frames_sent') >= 50);
++		check(playing.length >= 3, 'seconds of full play are in it', playing.length + ' lines');
++		const p = playing[playing.length - 1] || {};
++		check(num(p, 'ps5_answer_ms') === 4 && num(p, 'ps5_collect_ms') === 3 && num(p, 'ps5_mbps') === 12 && num(p, 'mac_decode_avg_ms') === 1.5 && num(p, 'ps5_loss_percent') === 0,
++			'the link to the PS5', 'answer ' + p.ps5_answer_ms + ' ms, a picture\'s packets ' + p.ps5_collect_ms + ' ms');
++		check(num(p, 'ps5_frames') >= 50 && num(p, 'ps5_gap_avg_ms') > 10 && num(p, 'ps5_gap_avg_ms') < 25 && num(p, 'mac_pass_avg_ms') >= 0 && num(p, 'mac_pass_avg_ms') < 5
++			&& num(p, 'mac_pass_max_ms') >= num(p, 'mac_pass_avg_ms') && num(p, 'mac_mbps_sent') > 0.1 && num(p, 'mac_audio_packets') > 20,
++			'this computer\'s part', p.ps5_frames + ' pictures, ' + p.mac_pass_avg_ms + ' ms inside, ' + p.mac_mbps_sent + ' Mbit/s on');
++		check(num(p, 'link_rtt_ms') !== null && num(p, 'link_relayed') === 0 && num(p, 'browser_rtt_ms') !== null && num(p, 'browser_packets') > 50,
++			'the link to the browser', 'round trip ' + p.link_rtt_ms + ' ms here, ' + p.browser_rtt_ms + ' ms in the browser');
++		check(num(p, 'browser_width') === 1920 && num(p, 'browser_decoded') >= 50 && num(p, 'browser_to_screen_ms') > 0 && num(p, 'browser_buffer_ms') !== null
++			&& num(p, 'browser_decode_ms') !== null && num(p, 'browser_screen_hz') > 20 && num(p, 'browser_audio_packets') > 20,
++			'the browser\'s own measurements', 'buffer ' + p.browser_buffer_ms + ' ms, decode ' + p.browser_decode_ms + ' ms, to the screen ' + p.browser_to_screen_ms + ' ms');
++		const expected = 2 + 3 + num(p, 'mac_pass_avg_ms') + num(p, 'browser_rtt_ms') / 2 + (num(p, 'browser_assemble_ms') || 0) + num(p, 'browser_to_screen_ms');
++		check(num(p, 'picture_delay_ms') !== null && Math.abs(num(p, 'picture_delay_ms') - expected) < 0.2,
++			'the measured parts of a picture\'s way add up', p.picture_delay_ms + ' ms, parts ' + expected.toFixed(1) + ' ms');
++		const inputs = rows.reduce((a, r) => a + (num(r, 'mac_inputs') || 0), 0);
++		const waited = rows.filter((r) => num(r, 'mac_input_wait_avg_ms') !== null);
++		check(inputs >= 10 && waited.length >= 2 && waited.every((r) => num(r, 'mac_input_wait_max_ms') >= num(r, 'mac_input_wait_avg_ms') && num(r, 'mac_input_wait_avg_ms') >= 0),
++			'the browser\'s keys and how long they waited', inputs + ' messages, waits in ' + waited.length + ' lines');
++		check(rows.some((r) => num(r, 'browser_mouse_captured') === 1) && rows.some((r) => num(r, 'browser_key_round_trip_ms') !== null),
++			'the page\'s state and a key\'s round trip');
++		const said = rows.map((r) => r.events).join(' | ');
++		check(/Browser connected/.test(said) && /A stream is attached/.test(said) && /The stream is detached/.test(said) && /Asked the console for a keyframe/.test(said) && /Browser session ended/.test(said),
++			'what the bridge said is in the table, with why the session ended', said.slice(0, 80));
++
++		const summary = fs.readFileSync(path.join(recordDir, summaries[0]), 'utf8');
++		check(summary.includes(tables[0]) && /Lasted\s+\d+ s|Lasted\s+\d+ min/.test(summary) && /1920 x 1080, 60 pictures a second/.test(summary) && /connected directly/.test(summary),
++			'the summary says what the session was');
++		const part = (label) => {
++			const line = summary.split('\n').find((l) => l.includes(label));
++			const m = line && /(-?\d+\.\d)\s+(-?\d+\.\d)\s+(-?\d+\.\d)\s*$/.exec(line);
++			return m ? m.slice(1).map(Number) : null;
++		};
++		const labels = ['PS5 to this computer, over the network', 'This computer: receiving all of a picture\'s packets', 'Inside this computer, from receiving to sending on',
++			'This computer to the browser, over the network', 'Browser: holding the picture in its buffer', 'Browser: decoding', 'Browser: from decoded to on the screen',
++			'All of the above, second by second'];
++		const got = labels.map(part);
++		check(got.every((g) => g && g[0] <= g[1] && g[1] <= g[2] && g[0] >= 0), 'it lists where a picture\'s time goes: typical, bad, worst',
++			labels.map((l, i) => got[i] ? got[i][0] : 'none').join(' / '));
++		check(got[0] && got[0][0] === 2 && got[1] && got[1][0] === 3, 'with half the PS5\'s answer time as the way from the PS5');
++		check(/The largest part is "/.test(summary) && /2\. A key's or a mouse movement's way to the PS5/.test(summary) && !!part('Browser to this computer and back')
++			&& !!part('Waiting for this computer\'s attention, longest') && !!part('This computer to the PS5 and back'), 'the largest part, and a key\'s way');
++		check(/3\. What stood out/.test(summary) && /no PS5 stream was running/.test(summary) && !/lost data/.test(summary), 'what stood out: the seconds without a stream, and no loss invented');
++		check(/From the PS5: \d+ pictures; 0 never arrived/.test(summary) && /From the browser's keyboard and mouse: \d+ messages/.test(summary)
++			&& /Browser session ended/.test(summary), 'the session in numbers, and what the bridge said');
++		check(!/nan|inf|undefined/i.test(summary.replace(/\binfo\w*/gi, '')), 'no broken numbers in it');
++
++		// the session that chiaki-ng's quitting ended
++		const second = readTable(path.join(recordDir, tables[1]));
++		const summary2 = fs.readFileSync(path.join(recordDir, summaries[1]), 'utf8');
++		check(second.rows.length >= 1 && second.rows.every((r) => r._cells === second.head.length) && summary2.includes(tables[1]) && /4\. The whole session in numbers/.test(summary2),
++			'a session that ends with chiaki-ng quitting is complete too', second.rows.length + ' lines');
++	}
++	if (process.env.KEEP_RECORDINGS) console.log('INFO the recordings are kept in ' + recordDir);
++	else { try { fs.rmSync(recordDir, { recursive: true, force: true }); } catch (e) {} }
+ 	console.log(`${passes} passed, ${failures} failed`);
+ 	if (failures) console.log('--- demo stderr (last lines) ---\n' + stderr.split('\n').slice(-30).join('\n'));
+ 	process.exit(failures);
+diff --git a/bridge/web/player.html b/bridge/web/player.html
+index 976650a..8c022c3 100644
+--- a/bridge/web/player.html
++++ b/bridge/web/player.html
+@@ -90,7 +90,8 @@ const S = {
+ 	pc: null, ctl: null, mv: null, id: null,
+ 	locked: false, lockedAt: 0, held: new Set(), wheel: 0,
+ 	timers: [], prev: null, inputRtt: null, wakeLock: null,
+-	display: { sum: 0, n: 0, value: null },
++	display: { sum: 0, n: 0, max: 0, presented: 0, value: null },
++	refresh: { n: 0, max: 0, last: 0, run: 0 },
+ 	last: {},
+ };
+ window.__bridge = S; // read by automatic tests; harmless otherwise
+@@ -223,6 +224,7 @@ async function connect() {
+ 		S.timers.push(setInterval(() => sendCtl('h'), 250));
+ 		S.timers.push(setInterval(() => sendCtl('p ' + performance.now().toFixed(1)), 1000));
+ 		S.timers.push(setInterval(updateStats, 1000));
++		watchRefresh();
+ 	} catch (e) {
+ 		endSession(e.message || String(e));
+ 	} finally {
+@@ -366,14 +368,90 @@ function watchFrames() {
+ 	if (!('requestVideoFrameCallback' in HTMLVideoElement.prototype)) return;
+ 	const tick = (now, meta) => {
+ 		if (meta && meta.receiveTime && meta.expectedDisplayTime) {
+-			S.display.sum += meta.expectedDisplayTime - meta.receiveTime;
++			const wait = meta.expectedDisplayTime - meta.receiveTime;
++			S.display.sum += wait;
+ 			S.display.n++;
++			if (wait > S.display.max) S.display.max = wait;
+ 		}
++		if (meta && meta.presentedFrames) S.display.presented = meta.presentedFrames;
+ 		if (video.srcObject) video.requestVideoFrameCallback(tick);
+ 	};
+ 	video.requestVideoFrameCallback(tick);
+ }
+ 
++// ---------- how often this screen is drawn, and the longest wait between two drawings ----------
++function watchRefresh() {
++	const R = S.refresh, mine = ++R.run;
++	R.n = 0; R.max = 0; R.last = 0;
++	const tick = (now) => {
++		if (R.run !== mine || !S.pc) return;
++		if (R.last && now - R.last > R.max) R.max = now - R.last;
++		R.last = now; R.n++;
++		requestAnimationFrame(tick);
++	};
++	requestAnimationFrame(tick);
++}
++
++// ---------- this browser's own measurements, once a second, to the computer next to the PS5 ----------
++// It keeps them in its recording of the session. Names (all numbers; times in ms):
++//   w h fps mbps   the picture: size, pictures a second, Mbit/s received
++//   dec drop shown pictures decoded, thrown away, put on the screen in this second
++//   recv lost nack pli kf   video packets received and lost, resend requests, keyframe requests, keyframes
++//   frz frzms      freezes in this second and how long they lasted
++//   jit buf jbt    arrival jitter, time a picture waited in the buffer, the wait the browser aims for
++//   asm decms proc collecting a picture's packets, decoding it, both with the buffer wait
++//   disp dispx     a picture's last packet arriving to the picture on the screen: average and longest
++//   rtt keys relay network round trip to the bridge, a key's round trip over the data channel, 1 = relayed
++//   apk alost ajit abuf aconc   sound: packets, lost, jitter, buffer wait, samples made up to cover gaps
++//   hz rafx        times this screen was drawn in the second, longest wait between two drawings
++//   hid fs lock hw page hidden, full screen, mouse captured, picture decoded by the graphics chip
++function sendReport(o, v, a, p, shown) {
++	const r = [];
++	// a number the bridge takes: plain digits, and not absurdly large (one bad number would lose the whole report)
++	const put = (k, x, d) => { if (typeof x === 'number' && isFinite(x) && Math.abs(x) < 1e11) r.push(k + '=' + Number(x.toFixed(d == null ? 0 : d))); };
++	const diff = (cur, old, k) => (cur && old && typeof cur[k] === 'number' && typeof old[k] === 'number') ? cur[k] - old[k] : null;
++	const per = (sum, n, scale) => (sum != null && n > 0) ? sum / n * scale : null;
++	if (v) {
++		put('w', v.frameWidth); put('h', v.frameHeight); put('fps', v.framesPerSecond);
++		put('mbps', o.mbps, 2);
++		if (typeof v.jitter === 'number') put('jit', v.jitter * 1000, 2);
++		if (p && p.v) {
++			const dec = diff(v, p.v, 'framesDecoded'), emitted = diff(v, p.v, 'jitterBufferEmittedCount');
++			put('dec', dec); put('drop', diff(v, p.v, 'framesDropped'));
++			put('recv', diff(v, p.v, 'packetsReceived')); put('lost', diff(v, p.v, 'packetsLost'));
++			put('nack', diff(v, p.v, 'nackCount')); put('pli', diff(v, p.v, 'pliCount'));
++			put('kf', diff(v, p.v, 'keyFramesDecoded'));
++			put('frz', diff(v, p.v, 'freezeCount'));
++			const frozen = diff(v, p.v, 'totalFreezesDuration');
++			if (frozen != null) put('frzms', frozen * 1000);
++			put('buf', per(diff(v, p.v, 'jitterBufferDelay'), emitted, 1000), 2);
++			put('jbt', per(diff(v, p.v, 'jitterBufferTargetDelay'), emitted, 1000), 2);
++			put('asm', per(diff(v, p.v, 'totalAssemblyTime'), diff(v, p.v, 'framesAssembledFromMultiplePackets'), 1000), 2);
++			put('decms', per(diff(v, p.v, 'totalDecodeTime'), dec, 1000), 2);
++			put('proc', per(diff(v, p.v, 'totalProcessingDelay'), dec, 1000), 2);
++		}
++		if (typeof v.powerEfficientDecoder === 'boolean') put('hw', v.powerEfficientDecoder ? 1 : 0);
++	}
++	put('shown', shown);
++	put('disp', o.displayMs, 2); put('dispx', o.displayMaxMs, 2);
++	put('rtt', o.rttMs, 1); put('keys', o.inputRttMs, 1);
++	if (o.path) put('relay', o.path === 'relayed' ? 1 : 0);
++	if (a) {
++		if (typeof a.jitter === 'number') put('ajit', a.jitter * 1000, 2);
++		if (p && p.a) {
++			put('apk', diff(a, p.a, 'packetsReceived')); put('alost', diff(a, p.a, 'packetsLost'));
++			put('abuf', per(diff(a, p.a, 'jitterBufferDelay'), diff(a, p.a, 'jitterBufferEmittedCount'), 1000), 2);
++			put('aconc', diff(a, p.a, 'concealedSamples'));
++		}
++	}
++	put('hz', o.refreshHz, 1); put('rafx', o.refreshMaxMs, 1);
++	put('hid', document.hidden ? 1 : 0);
++	put('fs', document.fullscreenElement ? 1 : 0);
++	put('lock', S.locked ? 1 : 0);
++	if (r.length) sendCtl('t ' + r.join(' '));
++	S.report = r.length;
++}
++
+ // ---------- statistics ----------
+ async function updateStats() {
+ 	if (!S.pc) return;
+@@ -413,9 +491,18 @@ async function updateStats() {
+ 		out.path = relayed ? 'relayed' : 'direct';
+ 		out.remoteType = rc ? rc.candidateType : '';
+ 	}
+-	if (S.display.n) { out.displayMs = S.display.sum / S.display.n; S.display.sum = 0; S.display.n = 0; }
++	if (S.display.n) { out.displayMs = S.display.sum / S.display.n; out.displayMaxMs = S.display.max; }
++	S.display.sum = 0; S.display.n = 0; S.display.max = 0;
++	let shown = null;
++	if (S.display.presented) { if (p && p.presented) shown = S.display.presented - p.presented; }
++	if (p) {
++		out.refreshHz = S.refresh.n / ((now - p.t) / 1000);
++		if (S.refresh.max) out.refreshMaxMs = S.refresh.max;
++	}
++	S.refresh.n = 0; S.refresh.max = 0;
+ 	out.inputRttMs = S.inputRtt;
+-	S.prev = { t: now, v };
++	sendReport(out, v, a, p, shown);
++	S.prev = { t: now, v, a, presented: S.display.presented };
+ 	S.last = out;
+ 	render(out);
+ }
+diff --git a/gui/CMakeLists.txt b/gui/CMakeLists.txt
+index 6f78cfc..fad0635 100755
+--- a/gui/CMakeLists.txt
++++ b/gui/CMakeLists.txt
+@@ -133,7 +133,7 @@ endif()
+ target_link_libraries(chiaki SDL2::SDL2)
+ if(CHIAKI_ENABLE_BRIDGE)
+ 	# browser play: the console's picture, sound and controls through a web browser
+-	target_sources(chiaki PRIVATE include/bridgehost.h src/bridgehost.cpp)
++	target_sources(chiaki PRIVATE include/bridgehost.h src/bridgehost.cpp include/bridgerecorder.h src/bridgerecorder.cpp)
+ 	if(APPLE)
+ 		target_sources(chiaki PRIVATE src/bridgehost_mac.mm)
+ 	endif()
+diff --git a/gui/include/bridgehost.h b/gui/include/bridgehost.h
+index a9bbb8e..2c07345 100644
+--- a/gui/include/bridgehost.h
++++ b/gui/include/bridgehost.h
+@@ -9,6 +9,9 @@
+ // to the console, and the browser's keys and mouse, which go to a second KbmInput of that
+ // session. That KbmInput maps them with the same settings as the local keyboard and mouse, and
+ // its controller state is sent together with every other input.
++//
++// Every browser session is also recorded, one line a second, to find where delay comes from
++// (bridgerecorder.h).
+ 
+ #ifndef CHIAKI_BRIDGEHOST_H
+ #define CHIAKI_BRIDGEHOST_H
+@@ -26,6 +29,27 @@
+ class QCommandLineParser;
+ class StreamSession;
+ class BridgeWindow;
++class BridgeRecorder;
++
++/// The stream's own side of a browser session, for its recording: the link from the PS5 to
++/// this computer and this computer's own decoder. -1 or 0: not known.
++struct BridgeLinkSample
++{
++	// since the sample before
++	int frames_recovered = 0;     // pictures rebuilt after packets were lost on the way
++	int frames_lost = 0;          // pictures that never arrived
++	double decode_avg_ms = -1.0;  // this computer's own decoder, for one picture
++	double decode_max_ms = -1.0;
++	double answer_ms = -1.0;      // from a packet to the PS5 to the PS5's acknowledgement: a round trip
++	double collect_ms = -1.0;     // from a picture's first packet from the PS5 to all of it being here
++	// now
++	double bitrate_mbps = -1.0;   // measured from the PS5's pictures
++	double packet_loss = -1.0;    // 0 to 1, of the PS5's packets
++	// fixed for the session
++	double connect_rtt_ms = -1.0; // the round trip measured while connecting
++	int mtu_in = 0, mtu_out = 0;
++	int width = 0, height = 0, fps = 0, bitrate_kbps = 0;
++};
+ 
+ class BridgeHost : public QObject
+ {
+@@ -55,6 +79,15 @@ class BridgeHost : public QObject
+ 		void PushAudioHeader(unsigned channels, unsigned rate, unsigned frame_size) { core.PushAudioHeader(channels, rate, frame_size); }
+ 		void PushAudio(const uint8_t *data, size_t size) { core.PushAudioPacket(data, size); }
+ 
++		// ----- for the session's recording, on the application's thread -----
++		/// The link to the PS5 since the last call. false while no stream is running.
++		bool TakeLinkSample(BridgeLinkSample *out);
++		/// How long the browser's input waited for the application's thread since the last
++		/// call, in ms. -1: none came.
++		void TakeInputWait(double *avg_ms, double *max_ms);
++		/// nullptr when recording is switched off.
++		BridgeRecorder *Recorder() const { return recorder; }
++
+ 	signals:
+ 		void ViewerChanged(bool playing, const QString &who);
+ 		void Message(const QString &text);
+@@ -72,6 +105,10 @@ class BridgeHost : public QObject
+ 
+ 		chiaki_bridge::Bridge core;
+ 		BridgeWindow *window = nullptr;
++		BridgeRecorder *recorder = nullptr;
++		// the browser's input waiting for the application's thread; used on that thread only
++		double input_wait_sum_ms = 0.0, input_wait_max_ms = 0.0;
++		int input_wait_count = 0;
+ 
+ 		std::mutex session_mutex; // guards session and viewer_playing
+ 		StreamSession *session = nullptr;
+diff --git a/gui/include/bridgerecorder.h b/gui/include/bridgerecorder.h
+new file mode 100644
+index 0000000..38d6da6
+--- /dev/null
++++ b/gui/include/bridgerecorder.h
+@@ -0,0 +1,103 @@
++// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
++
++// Browser play: a recording of every browser session, to find where delay comes from.
++//
++// While a browser plays, one line a second goes into a table (a .csv file, which Numbers and
++// Excel open): the link from the PS5 to this computer, what this computer does with the
++// pictures and with the browser's input, the link to the browser, and the browser's own
++// measurements, which its page sends once a second. A line is written when the page's report
++// for that second has come, so that each line holds one report; when none comes, after a
++// second and a half. When the session ends, a text file next to the table says in plain words
++// where the time went and what stood out.
++//
++// The recordings are in the folder Directory() gives; the newest 30 sessions are kept.
++// CHIAKI_BRIDGE_RECORD=0 switches recording off, CHIAKI_BRIDGE_RECORD_DIR names another folder.
++//
++// Everything here runs on the application's thread.
++
++#ifndef CHIAKI_BRIDGERECORDER_H
++#define CHIAKI_BRIDGERECORDER_H
++
++#include "bridgehost.h"
++
++#include <QDateTime>
++#include <QElapsedTimer>
++#include <QFile>
++#include <QHash>
++#include <QObject>
++#include <QPair>
++#include <QString>
++#include <QStringList>
++#include <QTimer>
++#include <QVector>
++
++#include <vector>
++
++class BridgeRecorder : public QObject
++{
++	Q_OBJECT
++
++	public:
++		explicit BridgeRecorder(BridgeHost *host);
++
++		/// false when CHIAKI_BRIDGE_RECORD=0 switched recording off.
++		static bool Wanted();
++		static QString Directory();
++		/// The table's columns, in the order they are written.
++		static QStringList Columns();
++
++		/// The table being written, or nothing between sessions.
++		QString CurrentFile() const { return file.isOpen() ? file.fileName() : QString(); }
++		/// The table of the session that ended last.
++		QString LastFile() const { return last_file; }
++
++	signals:
++		/// A session's table and summary are complete.
++		void Finished(const QString &table, const QString &summary);
++
++	private:
++		struct Numbers
++		{
++			int count = 0;
++			double typical = 0.0, bad = 0.0, worst = 0.0, average = 0.0;
++		};
++
++		void Begin(const QString &who);
++		void End();
++		void Finish();
++		void Note(const QString &text);
++		void Poll();
++		void WriteRow(bool last);
++		void WriteSummary();
++		void Prune(const QString &dir);
++		void Keep(const QString &name, double value);
++		void Count(const QString &name, double value) { totals[name] += value; }
++		Numbers Of(const QString &name) const;
++
++		BridgeHost *host;
++		QFile file;
++		QString last_file;
++		QTimer timer;
++		QTimer end_timer;
++		QElapsedTimer elapsed;
++		QElapsedTimer since_row;
++		std::vector<chiaki_bridge::ViewerReport> waiting; // the page's reports for the next line
++		QDateTime started;
++		QString who;
++		QString codec;
++		QString path; // "direct" or "relayed", as last seen
++		BridgeLinkSample link; // the stream's fixed values, as last seen
++		bool have_link = false;
++		double last_answer_ms = -1.0; // the PS5's last answer time: one comes about once a second
++		double last_browser_rtt_ms = -1.0; // the browser's last round trip to this computer
++		bool keeping = false; // this line counts for the summary's typical values
++		int rows = 0;
++		QHash<QString, int> column_index;
++		QHash<QString, QVector<double>> kept; // every second's value, for the summary
++		QHash<QString, double> totals;
++		QStringList pending; // events since the last line
++		QStringList events; // all of the session's, with their times
++		QVector<QPair<QDateTime, QString>> recent; // the last events before a session
++};
++
++#endif // CHIAKI_BRIDGERECORDER_H
+diff --git a/gui/include/streamsession.h b/gui/include/streamsession.h
+index a499296..8b7563b 100755
+--- a/gui/include/streamsession.h
++++ b/gui/include/streamsession.h
+@@ -42,6 +42,7 @@
+ #include <QThread>
+ #include <QWaitCondition>
+ #include <QAtomicInteger>
++#include <atomic>
+ #if CHIAKI_GUI_ENABLE_SPEEX
+ #include <QQueue>
+ #include <speex/speex_echo.h>
+@@ -148,6 +149,7 @@ struct MicBuf
+ };
+ 
+ class KbmInput;
++struct BridgeLinkSample;
+ 
+ class StreamSession : public QObject
+ {
+@@ -231,6 +233,12 @@ class StreamSession : public QObject
+ 		static bool BridgeVideoSampleCb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user);
+ 		static void BridgeAudioHeaderCb(ChiakiAudioHeader *header, void *user);
+ 		static void BridgeAudioFrameCb(uint8_t *buf, size_t buf_size, void *user);
++		// for the recording of a browser session (BridgeTakeLinkSample); counted on chiaki's thread
++		std::atomic<int> bridge_frames_recovered { 0 }, bridge_frames_lost { 0 }, bridge_decode_count { 0 };
++		std::atomic<qint64> bridge_decode_sum_us { 0 }, bridge_decode_max_us { 0 };
++		// the library's totals at the last sample: the PS5's acknowledgements, and pictures collected
++		quint64 bridge_ack_sum_us = 0, bridge_ack_count = 0;
++		quint64 bridge_collect_sum_us = 0, bridge_collect_count = 0;
+ #endif
+ 		ChiakiControllerState touch_state;
+ 		QMap<int, uint8_t> touch_tracker;
+@@ -385,6 +393,9 @@ class StreamSession : public QObject
+ 		/// RequestIDR sets up for this computer's own picture. Safe from any thread at any
+ 		/// point of the session: nothing is sent unless the stream is up.
+ 		void BridgeRequestKeyframe();
++		/// For the recording of a browser session: the link to the PS5 and this computer's own
++		/// decoder since the last call. On the application's thread.
++		BridgeLinkSample BridgeTakeLinkSample();
+ #endif
+ 		void HandleKeyboardEvent(QKeyEvent *event);
+ 		void HandleTouchEvent(QTouchEvent *event, qreal width, qreal height);
+diff --git a/gui/src/bridgehost.cpp b/gui/src/bridgehost.cpp
+index e6dc79e..8fbf1ab 100644
+--- a/gui/src/bridgehost.cpp
++++ b/gui/src/bridgehost.cpp
+@@ -2,12 +2,16 @@
+ 
+ #include "bridgehost.h"
+ 
++#include "bridgerecorder.h"
+ #include "kbminput.h"
+ #include "streamsession.h"
+ 
+ #include <QApplication>
+ #include <QClipboard>
+ #include <QCommandLineParser>
++#include <QDesktopServices>
++#include <QDir>
++#include <QFileInfo>
+ #include <QFont>
+ #include <QFontDatabase>
+ #include <QGuiApplication>
+@@ -18,6 +22,7 @@
+ #include <QPushButton>
+ #include <QRegularExpression>
+ #include <QTimer>
++#include <QUrl>
+ #include <QVBoxLayout>
+ #include <QWidget>
+ 
+@@ -116,16 +121,32 @@ class BridgeWindow : public QWidget
+ 			remote->setTextInteractionFlags(Qt::TextSelectableByMouse);
+ 			layout->addWidget(remote);
+ 
++			recording = new QLabel(this);
++			recording->setWordWrap(true);
++			recording->setStyleSheet(QStringLiteral("color: palette(mid);"));
++			recording->setVisible(host->Recorder() != nullptr);
++			layout->addWidget(recording);
++
+ 			auto *buttons = new QHBoxLayout();
+ 			auto *copy = new QPushButton(tr("Copy link"), this);
+ 			auto *copy_pin = new QPushButton(tr("Copy link with PIN"), this);
++			auto *show_recordings = new QPushButton(tr("Show recordings"), this);
++			show_recordings->setToolTip(tr("Opens the folder with the recording of every browser session: a table with one line a second and a summary of where the delay came from."));
++			show_recordings->setVisible(host->Recorder() != nullptr);
+ 			disconnect = new QPushButton(tr("Disconnect browser"), this);
+ 			buttons->addWidget(copy);
+ 			buttons->addWidget(copy_pin);
++			buttons->addWidget(show_recordings);
+ 			buttons->addStretch(1);
+ 			buttons->addWidget(disconnect);
+ 			layout->addLayout(buttons);
+ 
++			connect(show_recordings, &QPushButton::clicked, this, []() {
++				const QString dir = BridgeRecorder::Directory();
++				QDir().mkpath(dir);
++				QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
++			});
++
+ 			connect(copy, &QPushButton::clicked, this, [this]() {
+ 				QGuiApplication::clipboard()->setText(FirstUrl());
+ 			});
+@@ -196,6 +217,15 @@ class BridgeWindow : public QWidget
+ 				line += tr(". Wrong PINs: %1").arg(s.wrong_pins);
+ 			stats->setText(line);
+ 			disconnect->setEnabled(s.viewer);
++			if(const BridgeRecorder *r = host->Recorder())
++			{
++				if(!r->CurrentFile().isEmpty())
++					recording->setText(tr("Recording this session, one line a second: %1").arg(QFileInfo(r->CurrentFile()).fileName()));
++				else if(!r->LastFile().isEmpty())
++					recording->setText(tr("The last session's recording: %1").arg(QFileInfo(r->LastFile()).fileName()));
++				else
++					recording->setText(tr("Every browser session is recorded, to find where delay comes from."));
++			}
+ 		}
+ 
+ 		static qint64 clock_ms()
+@@ -208,6 +238,7 @@ class BridgeWindow : public QWidget
+ 		QLabel *pin = nullptr;
+ 		QLabel *status = nullptr;
+ 		QLabel *stats = nullptr;
++		QLabel *recording = nullptr;
+ 		QLabel *last_input = nullptr;
+ 		QPushButton *disconnect = nullptr;
+ 		QTimer timer;
+@@ -329,6 +360,8 @@ bool BridgeHost::StartFromOptions(const QCommandLineParser &parser)
+ 	}
+ 
+ 	instance = host;
++	if(BridgeRecorder::Wanted())
++		host->recorder = new BridgeRecorder(host); // before the bridge stops at the end: it writes the summary first
+ 	QObject::connect(qApp, &QCoreApplication::aboutToQuit, host, [host]() { host->core.Stop(); });
+ 	qCInfo(chiakiBridge).noquote() << "Browser play on port" << config.port << "addresses" << host->LocalUrls().join(QStringLiteral(", "));
+ 	host->window = new BridgeWindow(host);
+@@ -395,7 +428,14 @@ void BridgeHost::OnInput(const chiaki_bridge::InputEvent &event)
+ 	if(!k && event.kind == chiaki_bridge::InputKind::MouseMove)
+ 		return;
+ 	// to the application's thread, where KbmInput lives, in the order the events came
+-	QMetaObject::invokeMethod(this, [this, k, event]() {
++	const std::chrono::steady_clock::time_point handed = std::chrono::steady_clock::now();
++	QMetaObject::invokeMethod(this, [this, k, event, handed]() {
++		// for the recording: how long this input waited for the application's thread
++		const double waited = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - handed).count();
++		input_wait_sum_ms += waited;
++		input_wait_count++;
++		if(waited > input_wait_max_ms)
++			input_wait_max_ms = waited;
+ 		// shown in the window even without a stream: it tells that the browser's keys arrive
+ 		if(event.kind != chiaki_bridge::InputKind::MouseMove)
+ 			emit InputArrived(static_cast<int>(event.kind), QString::fromStdString(event.name), event.down, event.notches);
+@@ -421,6 +461,28 @@ void BridgeHost::OnInput(const chiaki_bridge::InputEvent &event)
+ 	}, Qt::QueuedConnection);
+ }
+ 
++bool BridgeHost::TakeLinkSample(BridgeLinkSample *out)
++{
++	// the session lives on this thread, and Detach, also on this thread, comes before it goes
++	StreamSession *s;
++	{
++		std::lock_guard<std::mutex> lock(session_mutex);
++		s = session;
++	}
++	if(!s)
++		return false;
++	*out = s->BridgeTakeLinkSample();
++	return true;
++}
++
++void BridgeHost::TakeInputWait(double *avg_ms, double *max_ms)
++{
++	*avg_ms = input_wait_count ? input_wait_sum_ms / input_wait_count : -1.0;
++	*max_ms = input_wait_count ? input_wait_max_ms : -1.0;
++	input_wait_sum_ms = input_wait_max_ms = 0.0;
++	input_wait_count = 0;
++}
++
+ void BridgeHost::OnViewer(bool playing, const std::string &who)
+ {
+ 	QPointer<KbmInput> k;
+diff --git a/gui/src/bridgerecorder.cpp b/gui/src/bridgerecorder.cpp
+new file mode 100644
+index 0000000..4fa7ce7
+--- /dev/null
++++ b/gui/src/bridgerecorder.cpp
+@@ -0,0 +1,722 @@
++// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
++
++#include "bridgerecorder.h"
++
++#include <QCoreApplication>
++#include <QDir>
++#include <QFileInfo>
++#include <QLoggingCategory>
++#include <QStandardPaths>
++#include <QTextStream>
++
++#include <algorithm>
++#include <cmath>
++#include <limits>
++#include <vector>
++
++Q_DECLARE_LOGGING_CATEGORY(chiakiBridge)
++
++namespace
++{
++const int KEEP_SESSIONS = 30;
++const int KEEP_SECONDS = 6 * 3600; // the summary looks at this much of a session
++const int KEEP_EVENTS = 300;
++
++// The page's measurements (bridge/web/player.html) and the columns they go to. Reports that
++// came within one second become one line: 's' added up, 'm' the larger, 'l' the later one.
++struct BrowserColumn
++{
++	const char *key;
++	const char *column;
++	char merge;
++	int decimals;
++};
++const BrowserColumn BROWSER[] = {
++	{ "w", "browser_width", 'l', 0 },
++	{ "h", "browser_height", 'l', 0 },
++	{ "fps", "browser_fps", 'l', 0 },
++	{ "mbps", "browser_mbps", 'l', 2 },
++	{ "dec", "browser_decoded", 's', 0 },
++	{ "drop", "browser_dropped", 's', 0 },
++	{ "shown", "browser_shown", 's', 0 },
++	{ "recv", "browser_packets", 's', 0 },
++	{ "lost", "browser_packets_lost", 's', 0 },
++	{ "nack", "browser_resend_requests", 's', 0 },
++	{ "pli", "browser_keyframe_requests", 's', 0 },
++	{ "kf", "browser_keyframes", 's', 0 },
++	{ "frz", "browser_freezes", 's', 0 },
++	{ "frzms", "browser_freeze_ms", 's', 0 },
++	{ "jit", "browser_jitter_ms", 'l', 2 },
++	{ "buf", "browser_buffer_ms", 'l', 2 },
++	{ "jbt", "browser_buffer_target_ms", 'l', 2 },
++	{ "asm", "browser_assemble_ms", 'l', 2 },
++	{ "decms", "browser_decode_ms", 'l', 2 },
++	{ "proc", "browser_buffer_and_decode_ms", 'l', 2 },
++	{ "disp", "browser_to_screen_ms", 'l', 2 },
++	{ "dispx", "browser_to_screen_max_ms", 'm', 2 },
++	{ "rtt", "browser_rtt_ms", 'l', 1 },
++	{ "keys", "browser_key_round_trip_ms", 'l', 1 },
++	{ "relay", "browser_relayed", 'l', 0 },
++	{ "apk", "browser_audio_packets", 's', 0 },
++	{ "alost", "browser_audio_lost", 's', 0 },
++	{ "ajit", "browser_audio_jitter_ms", 'l', 2 },
++	{ "abuf", "browser_audio_buffer_ms", 'l', 2 },
++	{ "aconc", "browser_audio_made_up_samples", 's', 0 },
++	{ "hz", "browser_screen_hz", 'l', 1 },
++	{ "rafx", "browser_draw_gap_max_ms", 'm', 1 },
++	{ "hid", "browser_hidden", 'm', 0 },
++	{ "fs", "browser_fullscreen", 'l', 0 },
++	{ "lock", "browser_mouse_captured", 'l', 0 },
++	{ "hw", "browser_hardware_decode", 'l', 0 },
++};
++
++// this computer's own columns, before the browser's
++const char *const OWN[] = {
++	"time", "seconds", "stream", "picture_delay_ms",
++	"ps5_answer_ms", "ps5_collect_ms", "ps5_mbps", "ps5_loss_percent", "ps5_frames", "ps5_frames_lost", "ps5_frames_rebuilt",
++	"ps5_gap_avg_ms", "ps5_gap_max_ms",
++	"mac_pass_avg_ms", "mac_pass_max_ms", "mac_decode_avg_ms", "mac_decode_max_ms",
++	"mac_frames_sent", "mac_mbps_sent", "mac_keyframes_sent", "mac_frames_held_back", "mac_keyframes_asked",
++	"mac_audio_packets", "mac_inputs", "mac_input_wait_avg_ms", "mac_input_wait_max_ms",
++	"link_rtt_ms", "link_relayed",
++};
++
++QString Whole(double v)
++{
++	return QString::number(v, 'f', 0);
++}
++
++QString Ms(double v)
++{
++	return QString::number(v, 'f', 1);
++}
++
++QString Times(double n)
++{
++	if(n == 1)
++		return QStringLiteral("once");
++	if(n == 2)
++		return QStringLiteral("twice");
++	return Whole(n) + QStringLiteral(" times");
++}
++}
++
++bool BridgeRecorder::Wanted()
++{
++	return qEnvironmentVariable("CHIAKI_BRIDGE_RECORD") != QLatin1String("0");
++}
++
++QString BridgeRecorder::Directory()
++{
++	const QString chosen = qEnvironmentVariable("CHIAKI_BRIDGE_RECORD_DIR");
++	if(!chosen.isEmpty())
++		return chosen;
++	return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/browser-play");
++}
++
++QStringList BridgeRecorder::Columns()
++{
++	QStringList columns;
++	for(const char *name : OWN)
++		columns.append(QLatin1String(name));
++	for(const BrowserColumn &c : BROWSER)
++		columns.append(QLatin1String(c.column));
++	columns.append(QStringLiteral("events"));
++	return columns;
++}
++
++BridgeRecorder::BridgeRecorder(BridgeHost *host) : QObject(host), host(host)
++{
++	const QStringList columns = Columns();
++	for(int i = 0; i < columns.size(); i++)
++		column_index.insert(columns.at(i), i);
++
++	timer.setInterval(50);
++	timer.setTimerType(Qt::PreciseTimer);
++	connect(&timer, &QTimer::timeout, this, &BridgeRecorder::Poll);
++	// the bridge says why a session ended a moment after it says that it ended
++	end_timer.setSingleShot(true);
++	end_timer.setInterval(300);
++	connect(&end_timer, &QTimer::timeout, this, &BridgeRecorder::Finish);
++
++	connect(host, &BridgeHost::ViewerChanged, this, [this](bool playing, const QString &from) {
++		if(playing)
++			Begin(from);
++		else
++			End();
++	});
++	connect(host, &BridgeHost::Message, this, &BridgeRecorder::Note);
++	connect(qApp, &QCoreApplication::aboutToQuit, this, &BridgeRecorder::Finish);
++}
++
++void BridgeRecorder::Begin(const QString &from)
++{
++	if(file.isOpen() && !end_timer.isActive())
++	{
++		// the session that is being recorded: its connection dropped for a moment and is back
++		if(!from.isEmpty())
++			who = from;
++		return;
++	}
++	Finish(); // a session that was still ending
++	const QString dir = Directory();
++	if(!QDir().mkpath(dir))
++	{
++		qCWarning(chiakiBridge).noquote() << "This browser session is not recorded: the folder" << dir << "cannot be made";
++		return;
++	}
++	Prune(dir);
++
++	started = QDateTime::currentDateTime();
++	const QString base = dir + QStringLiteral("/browser_play_") + started.toString(QStringLiteral("yyyy-MM-dd_HH-mm-ss"));
++	QString name = base + QStringLiteral(".csv");
++	for(int n = 2; QFileInfo::exists(name); n++)
++		name = base + QStringLiteral("_%1.csv").arg(n);
++	file.setFileName(name);
++	if(!file.open(QIODevice::WriteOnly | QIODevice::Text))
++	{
++		qCWarning(chiakiBridge).noquote() << "This browser session is not recorded:" << name << "cannot be written:" << file.errorString();
++		return;
++	}
++	file.write(Columns().join(QLatin1Char(',')).toUtf8() + '\n');
++	file.flush();
++
++	who = from;
++	codec.clear();
++	path.clear();
++	link = BridgeLinkSample();
++	have_link = false;
++	last_answer_ms = -1.0;
++	last_browser_rtt_ms = -1.0;
++	waiting.clear();
++	rows = 0;
++	kept.clear();
++	totals.clear();
++	pending.clear();
++	events.clear();
++	// what the bridge said just before the browser was through belongs to this session
++	for(const QPair<QDateTime, QString> &r : std::as_const(recent))
++	{
++		if(r.first.msecsTo(started) > 3000)
++			continue;
++		pending.append(r.second);
++		events.append(r.first.toString(QStringLiteral("HH:mm:ss")) + QStringLiteral("  ") + r.second);
++	}
++	recent.clear();
++
++	// the measurements start here
++	host->Core().TakeInterval();
++	host->Core().TakeViewerReports();
++	BridgeLinkSample unused;
++	host->TakeLinkSample(&unused);
++	double a, m;
++	host->TakeInputWait(&a, &m);
++	elapsed.start();
++	since_row.start();
++	timer.start();
++	qCInfo(chiakiBridge).noquote() << "Recording this browser session:" << name;
++}
++
++void BridgeRecorder::End()
++{
++	if(!file.isOpen() || end_timer.isActive())
++		return;
++	timer.stop();
++	end_timer.start();
++}
++
++void BridgeRecorder::Finish()
++{
++	end_timer.stop();
++	timer.stop();
++	if(!file.isOpen())
++		return;
++	WriteRow(true);
++	file.close();
++	last_file = file.fileName();
++	WriteSummary();
++}
++
++void BridgeRecorder::Note(const QString &text)
++{
++	const QDateTime now = QDateTime::currentDateTime();
++	if(!file.isOpen())
++	{
++		recent.append(qMakePair(now, text));
++		while(recent.size() > 8)
++			recent.removeFirst();
++		return;
++	}
++	pending.append(text);
++	if(events.size() < KEEP_EVENTS)
++		events.append(now.toString(QStringLiteral("HH:mm:ss")) + QStringLiteral("  ") + text);
++}
++
++void BridgeRecorder::Keep(const QString &name, double value)
++{
++	if(keeping && std::isfinite(value))
++		kept[name].append(value);
++}
++
++void BridgeRecorder::Poll()
++{
++	if(!file.isOpen())
++		return;
++	for(chiaki_bridge::ViewerReport &report : host->Core().TakeViewerReports())
++		waiting.push_back(std::move(report));
++	// A line when the page's report for this second is here, so that each line holds one
++	// report; without a report, after a second and a half. Never two lines within half a second.
++	const qint64 since = since_row.elapsed();
++	if((!waiting.empty() && since >= 500) || since >= 1500)
++		WriteRow(false);
++}
++
++void BridgeRecorder::WriteRow(bool last)
++{
++	if(!file.isOpen())
++		return;
++	chiaki_bridge::Bridge &core = host->Core();
++	const chiaki_bridge::Stats stats = core.GetStats();
++	const chiaki_bridge::Interval iv = core.TakeInterval();
++	for(chiaki_bridge::ViewerReport &report : core.TakeViewerReports())
++		waiting.push_back(std::move(report));
++	std::vector<chiaki_bridge::ViewerReport> reports;
++	reports.swap(waiting);
++	since_row.start();
++	BridgeLinkSample now_link;
++	const bool stream = host->TakeLinkSample(&now_link);
++	double wait_avg = -1.0, wait_max = -1.0;
++	host->TakeInputWait(&wait_avg, &wait_max);
++	if(last && iv.seconds < 0.5 && pending.isEmpty())
++		return;
++	// the last line is a part of a second, some of it after the browser left: in the table, not in the summary's typical values
++	keeping = !last && rows < KEEP_SECONDS;
++
++	QStringList cells;
++	cells.reserve(column_index.size());
++	for(int i = 0; i < column_index.size(); i++)
++		cells.append(QString());
++	auto put = [&](const char *column, double value, int decimals) {
++		if(!std::isfinite(value))
++			return;
++		const QString name = QLatin1String(column);
++		const int i = column_index.value(name, -1);
++		if(i < 0)
++			return;
++		cells[i] = QString::number(value, 'f', decimals);
++		Keep(name, value);
++	};
++
++	cells[column_index.value(QStringLiteral("time"))] = QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss.zzz"));
++	put("seconds", elapsed.elapsed() / 1000.0, 1);
++	put("stream", stream ? 1 : 0, 0);
++	if(!last)
++	{
++		Count(QStringLiteral("seconds"), iv.seconds);
++		if(!stream)
++			Count(QStringLiteral("seconds_without_stream"), iv.seconds);
++	}
++
++	// ----- the PS5 and this computer -----
++	if(stream)
++	{
++		link = now_link;
++		have_link = true;
++		if(now_link.answer_ms >= 0)
++		{
++			put("ps5_answer_ms", now_link.answer_ms, 2);
++			last_answer_ms = now_link.answer_ms;
++		}
++		if(now_link.collect_ms >= 0)
++			put("ps5_collect_ms", now_link.collect_ms, 2);
++		if(now_link.bitrate_mbps >= 0)
++			put("ps5_mbps", now_link.bitrate_mbps, 2);
++		if(now_link.packet_loss >= 0)
++			put("ps5_loss_percent", now_link.packet_loss * 100.0, 2);
++		put("ps5_frames_lost", now_link.frames_lost, 0);
++		put("ps5_frames_rebuilt", now_link.frames_recovered, 0);
++		Count(QStringLiteral("ps5_frames_lost"), now_link.frames_lost);
++		Count(QStringLiteral("ps5_frames_rebuilt"), now_link.frames_recovered);
++		if(now_link.decode_avg_ms >= 0)
++		{
++			put("mac_decode_avg_ms", now_link.decode_avg_ms, 2);
++			put("mac_decode_max_ms", now_link.decode_max_ms, 2);
++		}
++	}
++	put("ps5_frames", iv.frames_in, 0);
++	Count(QStringLiteral("ps5_frames"), iv.frames_in);
++	if(iv.gap_avg_ms >= 0)
++	{
++		put("ps5_gap_avg_ms", iv.gap_avg_ms, 2);
++		put("ps5_gap_max_ms", iv.gap_max_ms, 2);
++		// even at 60 pictures a second is 16.7 ms from one to the next
++		if(!last && stream && now_link.fps > 0 && iv.gap_max_ms > 2.5 * 1000.0 / now_link.fps)
++			Count(QStringLiteral("uneven_seconds"), iv.seconds);
++	}
++	if(iv.handle_avg_ms >= 0)
++	{
++		put("mac_pass_avg_ms", iv.handle_avg_ms, 3);
++		put("mac_pass_max_ms", iv.handle_max_ms, 3);
++	}
++	put("mac_frames_sent", iv.frames_out, 0);
++	put("mac_mbps_sent", iv.seconds > 0 ? iv.bytes_out * 8.0 / 1e6 / iv.seconds : 0.0, 2);
++	put("mac_keyframes_sent", iv.keyframes, 0);
++	put("mac_frames_held_back", iv.frames_skipped, 0);
++	put("mac_keyframes_asked", iv.keyframe_requests, 0);
++	put("mac_audio_packets", iv.audio_packets, 0);
++	put("mac_inputs", iv.input_messages, 0);
++	Count(QStringLiteral("mac_frames_sent"), iv.frames_out);
++	Count(QStringLiteral("mac_keyframes_sent"), iv.keyframes);
++	Count(QStringLiteral("mac_frames_held_back"), iv.frames_skipped);
++	Count(QStringLiteral("mac_keyframes_asked"), iv.keyframe_requests);
++	Count(QStringLiteral("mac_inputs"), iv.input_messages);
++	if(wait_avg >= 0)
++	{
++		put("mac_input_wait_avg_ms", wait_avg, 2);
++		put("mac_input_wait_max_ms", wait_max, 2);
++	}
++
++	// ----- the link to the browser, as the bridge sees it -----
++	if(stats.rtt_ms >= 0)
++		put("link_rtt_ms", stats.rtt_ms, 1);
++	if(!stats.connection_type.empty())
++	{
++		path = QString::fromStdString(stats.connection_type);
++		put("link_relayed", path == QLatin1String("relayed") ? 1 : 0, 0);
++	}
++	if(!stats.video_codec.empty())
++		codec = QString::fromStdString(stats.video_codec);
++
++	// ----- the browser's own measurements -----
++	QHash<QString, double> browser;
++	for(const chiaki_bridge::ViewerReport &report : reports)
++	{
++		for(const std::pair<std::string, double> &value : report)
++		{
++			const QString key = QString::fromStdString(value.first);
++			char merge = 0;
++			for(const BrowserColumn &c : BROWSER)
++			{
++				if(key == QLatin1String(c.key))
++					merge = c.merge;
++			}
++			if(!merge)
++				continue; // a name this version does not know
++			auto it = browser.find(key);
++			if(it == browser.end())
++				browser.insert(key, value.second);
++			else if(merge == 's')
++				it.value() += value.second;
++			else if(merge == 'm')
++				it.value() = qMax(it.value(), value.second);
++			else
++				it.value() = value.second;
++		}
++	}
++	for(const BrowserColumn &c : BROWSER)
++	{
++		const auto it = browser.constFind(QLatin1String(c.key));
++		if(it == browser.constEnd())
++			continue;
++		put(c.column, it.value(), c.decimals);
++		if(c.merge == 's')
++			Count(QLatin1String(c.column), it.value());
++	}
++	auto got = [&](const char *key, double *out) {
++		const auto it = browser.constFind(QLatin1String(key));
++		if(it == browser.constEnd())
++			return false;
++		*out = it.value();
++		return true;
++	};
++	double flag = 0.0;
++	if(!last && got("hid", &flag) && flag >= 1.0)
++		Count(QStringLiteral("seconds_hidden"), iv.seconds);
++	if(!last && got("hw", &flag))
++		Count(flag >= 1.0 ? QStringLiteral("seconds_hardware") : QStringLiteral("seconds_software"), iv.seconds);
++
++	// ----- a picture's way to the screen, in the parts that can be measured -----
++	const double nan = std::numeric_limits<double>::quiet_NaN();
++	double ps5_way = nan; // one way: half of the PS5's answer time
++	if(stream)
++	{
++		if(last_answer_ms >= 0)
++			ps5_way = last_answer_ms / 2.0;
++		else if(now_link.connect_rtt_ms >= 0)
++			ps5_way = now_link.connect_rtt_ms / 2.0;
++	}
++	// One way to the browser: half of the round trip the browser measures. This computer's
++	// own figure (link_rtt_ms) includes a wait at the browser's end and is not mixed in.
++	double net_way = nan;
++	got("rtt", &last_browser_rtt_ms);
++	if(last_browser_rtt_ms >= 0)
++		net_way = last_browser_rtt_ms / 2.0;
++	Keep(QStringLiteral("~ps5_way"), ps5_way);
++	Keep(QStringLiteral("~net_way"), net_way);
++	double assemble = 0.0, to_screen = 0.0, buffer = 0.0, decode = 0.0;
++	got("asm", &assemble);
++	if(got("disp", &to_screen))
++	{
++		// the browser counts its buffer from a picture's first packet and the way to the
++		// screen from its last: the time the packets take to come in lies between the two
++		if(got("buf", &buffer) && got("decms", &decode))
++		{
++			const double wait = qMax(0.0, buffer - assemble);
++			Keep(QStringLiteral("~browser_wait"), wait);
++			Keep(QStringLiteral("~browser_screen"), qMax(0.0, to_screen - wait - decode));
++		}
++		if(std::isfinite(ps5_way) && std::isfinite(net_way))
++			put("picture_delay_ms", ps5_way + (stream ? qMax(0.0, now_link.collect_ms) : 0.0) + qMax(0.0, iv.handle_avg_ms)
++				+ net_way + assemble + to_screen, 1);
++	}
++
++	if(!pending.isEmpty())
++	{
++		QString text = pending.join(QStringLiteral(" | "));
++		text.replace(QLatin1Char('"'), QStringLiteral("\"\""));
++		text.replace(QLatin1Char('\n'), QLatin1Char(' '));
++		cells[column_index.value(QStringLiteral("events"))] = QLatin1Char('"') + text + QLatin1Char('"');
++		pending.clear();
++	}
++	file.write(cells.join(QLatin1Char(',')).toUtf8() + '\n');
++	file.flush();
++	rows++;
++}
++
++BridgeRecorder::Numbers BridgeRecorder::Of(const QString &name) const
++{
++	Numbers n;
++	const auto it = kept.constFind(name);
++	if(it == kept.constEnd() || it.value().isEmpty())
++		return n;
++	QVector<double> sorted = it.value();
++	std::sort(sorted.begin(), sorted.end());
++	n.count = sorted.size();
++	n.typical = n.count % 2 ? sorted.at(n.count / 2) : (sorted.at(n.count / 2 - 1) + sorted.at(n.count / 2)) / 2.0;
++	n.bad = sorted.at(qBound(0, static_cast<int>(std::ceil(n.count * 0.95)) - 1, n.count - 1));
++	n.worst = sorted.last();
++	double sum = 0.0;
++	for(double v : std::as_const(sorted))
++		sum += v;
++	n.average = sum / n.count;
++	return n;
++}
++
++void BridgeRecorder::WriteSummary()
++{
++	QString name = last_file;
++	name.chop(4);
++	name += QStringLiteral("_summary.txt");
++	QFile out(name);
++	if(!out.open(QIODevice::WriteOnly | QIODevice::Text))
++	{
++		qCWarning(chiakiBridge).noquote() << "The summary" << name << "cannot be written:" << out.errorString();
++		emit Finished(last_file, QString());
++		return;
++	}
++	QTextStream t(&out);
++	auto total = [this](const char *n) { return totals.value(QLatin1String(n), 0.0); };
++	auto heading = [&t](const QString &text) {
++		t << "\n" << text << "\n" << QString(text.size(), QLatin1Char('-')) << "\n";
++	};
++	const int label_width = 54;
++	auto line = [&](const QString &label, const Numbers &n) {
++		t << "  " << label.leftJustified(label_width, QLatin1Char(' '));
++		if(!n.count)
++			t << "   not measured\n";
++		else
++			t << Ms(n.typical).rightJustified(9) << Ms(n.bad).rightJustified(9) << Ms(n.worst).rightJustified(9) << "\n";
++	};
++
++	const int seconds = qRound(elapsed.elapsed() / 1000.0);
++	t << "Browser play: the recording of one session\n";
++	t << "==========================================\n\n";
++	t << "Started   " << started.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")) << "\n";
++	t << "Lasted    ";
++	if(seconds >= 3600)
++		t << seconds / 3600 << " h ";
++	if(seconds >= 60)
++		t << (seconds % 3600) / 60 << " min ";
++	t << seconds % 60 << " s\n";
++	t << "Browser   " << (who.isEmpty() ? QStringLiteral("address not known") : who);
++	if(path == QLatin1String("relayed"))
++		t << ", connected through a relay server";
++	else if(path == QLatin1String("direct"))
++		t << ", connected directly";
++	t << "\n";
++	t << "Picture   " << (codec.isEmpty() ? QStringLiteral("none was sent") : codec);
++	if(have_link && link.width > 0)
++		t << ", " << link.width << " x " << link.height << ", " << link.fps << " pictures a second, "
++			<< link.bitrate_kbps << " kbit/s asked from the PS5";
++	t << "\n";
++	if(have_link && link.connect_rtt_ms >= 0)
++		t << "PS5 link  round trip " << Ms(link.connect_rtt_ms) << " ms when connecting, packets of up to "
++			<< link.mtu_in << " bytes in and " << link.mtu_out << " out\n";
++	t << "Table     " << QFileInfo(last_file).fileName() << ", next to this file: one line for every second\n";
++	if(seconds > KEEP_SECONDS)
++		t << "          The typical values below are from the first " << KEEP_SECONDS / 3600 << " hours.\n";
++
++	// ---------------------------------------------------------------------------
++	heading(QStringLiteral("1. A picture's way from the PS5 to the player's screen"));
++	t << "In milliseconds. \"Typical\" is the middle second of the session, \"bad\" is a second that\n"
++		"only one in twenty was worse than, \"worst\" is the worst second.\n\n";
++	t << "  " << QString().leftJustified(label_width, QLatin1Char(' ')) << "  typical      bad    worst\n";
++	struct Part
++	{
++		QString label;
++		Numbers n;
++	};
++	const QVector<Part> parts = {
++		{ QStringLiteral("PS5 to this computer, over the network"), Of(QStringLiteral("~ps5_way")) },
++		{ QStringLiteral("This computer: receiving all of a picture's packets"), Of(QStringLiteral("ps5_collect_ms")) },
++		{ QStringLiteral("Inside this computer, from receiving to sending on"), Of(QStringLiteral("mac_pass_avg_ms")) },
++		{ QStringLiteral("This computer to the browser, over the network"), Of(QStringLiteral("~net_way")) },
++		{ QStringLiteral("Browser: receiving all of a picture's packets"), Of(QStringLiteral("browser_assemble_ms")) },
++		{ QStringLiteral("Browser: holding the picture in its buffer"), Of(QStringLiteral("~browser_wait")) },
++		{ QStringLiteral("Browser: decoding"), Of(QStringLiteral("browser_decode_ms")) },
++		{ QStringLiteral("Browser: from decoded to on the screen"), Of(QStringLiteral("~browser_screen")) },
++	};
++	for(const Part &p : parts)
++		line(p.label, p.n);
++	const Numbers all = Of(QStringLiteral("picture_delay_ms"));
++	line(QStringLiteral("All of the above, second by second"), all);
++	t << "\nThe two network lines are half of a measured round trip each. Two things are not in the\n"
++		"table, because nothing here can measure them: the time the PS5 takes to draw and compress\n"
++		"a picture, and the delay inside the player's screen.\n";
++	const Part *largest = nullptr;
++	for(const Part &p : parts)
++	{
++		if(p.n.count && (!largest || p.n.typical > largest->n.typical))
++			largest = &p;
++	}
++	if(largest && all.count)
++		t << "The largest part is \"" << largest->label << "\": typically " << Ms(largest->n.typical)
++			<< " of " << Ms(all.typical) << " ms.\n";
++	const Numbers decode_avg = Of(QStringLiteral("mac_decode_avg_ms"));
++	if(decode_avg.count)
++		t << "This computer also decodes every picture for its own window: typically " << Ms(decode_avg.typical)
++			<< " ms a picture. That happens after the picture has gone to the browser.\n";
++
++	// ---------------------------------------------------------------------------
++	heading(QStringLiteral("2. A key's or a mouse movement's way to the PS5"));
++	t << "  " << QString().leftJustified(label_width, QLatin1Char(' ')) << "  typical      bad    worst\n";
++	line(QStringLiteral("Browser to this computer and back (a round trip)"), Of(QStringLiteral("browser_key_round_trip_ms")));
++	line(QStringLiteral("Waiting for this computer's attention, on average"), Of(QStringLiteral("mac_input_wait_avg_ms")));
++	line(QStringLiteral("Waiting for this computer's attention, longest"), Of(QStringLiteral("mac_input_wait_max_ms")));
++	line(QStringLiteral("This computer to the PS5 and back (a round trip)"), Of(QStringLiteral("ps5_answer_ms")));
++	t << "\nA key travels one way, so it takes about half of each round trip.\n";
++
++	// ---------------------------------------------------------------------------
++	heading(QStringLiteral("3. What stood out"));
++	QStringList found;
++	const double frame_ms = have_link && link.fps > 0 ? 1000.0 / link.fps : 0.0;
++	if(total("seconds_without_stream") >= 0.5)
++		found.append(QStringLiteral("For %1 of the %2 seconds no PS5 stream was running, so the browser had no picture.")
++			.arg(Whole(total("seconds_without_stream"))).arg(seconds));
++	const Numbers ps5_loss = Of(QStringLiteral("ps5_loss_percent"));
++	if(total("ps5_frames_lost") > 0 || total("ps5_frames_rebuilt") > 0 || (ps5_loss.count && ps5_loss.average >= 0.1))
++		found.append(QStringLiteral("The link from the PS5 lost data: %1 pictures never arrived and %2 were rebuilt from spare data; "
++			"packet loss was %3 % on average and %4 % in the worst second. A lost picture shows as a stutter.")
++			.arg(Whole(total("ps5_frames_lost"))).arg(Whole(total("ps5_frames_rebuilt")))
++			.arg(QString::number(ps5_loss.average, 'f', 2)).arg(QString::number(ps5_loss.worst, 'f', 2)));
++	const Numbers gap_max = Of(QStringLiteral("ps5_gap_max_ms"));
++	if(frame_ms > 0 && total("uneven_seconds") >= qMax(3.0, total("seconds") * 0.02))
++		found.append(QStringLiteral("The PS5's pictures arrived unevenly in %1 of the %2 seconds: the longest pause between two was %3 ms, "
++			"and %4 ms would be even.")
++			.arg(Whole(total("uneven_seconds"))).arg(seconds).arg(Ms(gap_max.worst)).arg(Ms(frame_ms)));
++	const Numbers pass_max = Of(QStringLiteral("mac_pass_max_ms"));
++	if(pass_max.count && pass_max.bad > 5.0)
++		found.append(QStringLiteral("This computer held single pictures for up to %1 ms before sending them on (%2 ms in a bad second).")
++			.arg(Ms(pass_max.worst)).arg(Ms(pass_max.bad)));
++	const Numbers decode_max = Of(QStringLiteral("mac_decode_max_ms"));
++	if(frame_ms > 0 && decode_max.count && decode_max.bad > frame_ms)
++		found.append(QStringLiteral("This computer's own decoder needed up to %1 ms for a picture (%2 ms in a bad second), longer than the %3 ms "
++			"between two pictures. While it works on one, the next one waits to be sent to the browser.")
++			.arg(Ms(decode_max.worst)).arg(Ms(decode_max.bad)).arg(Ms(frame_ms)));
++	const Numbers wait_max = Of(QStringLiteral("mac_input_wait_max_ms"));
++	if(wait_max.count && wait_max.bad > 8.0)
++		found.append(QStringLiteral("The browser's keys and mouse waited up to %1 ms for this computer's attention (%2 ms in a bad second).")
++			.arg(Ms(wait_max.worst)).arg(Ms(wait_max.bad)));
++	if(path == QLatin1String("relayed"))
++		found.append(QStringLiteral("The browser was not connected directly: everything went through a relay server, which is a longer way."));
++	if(total("browser_packets_lost") > 0 || total("browser_resend_requests") > 0 || total("browser_keyframe_requests") > 0)
++	{
++		const double packets = total("browser_packets");
++		found.append(QStringLiteral("The link to the browser lost %1 of %2 video packets (%3 %). The browser asked for %4 resends and %5 fresh keyframes.")
++			.arg(Whole(total("browser_packets_lost"))).arg(Whole(packets))
++			.arg(QString::number(packets > 0 ? total("browser_packets_lost") * 100.0 / packets : 0.0, 'f', 3))
++			.arg(Whole(total("browser_resend_requests"))).arg(Whole(total("browser_keyframe_requests"))));
++	}
++	if(total("browser_freezes") > 0)
++		found.append(QStringLiteral("The picture in the browser froze %1, for %2 ms in all. A pause of the stream itself counts as a freeze too.")
++			.arg(Times(total("browser_freezes"))).arg(Whole(total("browser_freeze_ms"))));
++	const Numbers held = Of(QStringLiteral("~browser_wait"));
++	const Numbers jitter = Of(QStringLiteral("browser_jitter_ms"));
++	if(held.count && held.typical > 15.0)
++		found.append(QStringLiteral("The browser held every picture about %1 ms in its buffer, although the page asks it not to wait. "
++			"It does that when pictures arrive unevenly; the unevenness it measured was %2 ms.")
++			.arg(Ms(held.typical)).arg(jitter.count ? Ms(jitter.typical) : QStringLiteral("?")));
++	const Numbers hz = Of(QStringLiteral("browser_screen_hz"));
++	const Numbers fps = Of(QStringLiteral("browser_fps"));
++	const double decoded = total("browser_decoded");
++	if(hz.count && fps.count && hz.typical + 3.0 < fps.typical && total("seconds_hidden") * 2 < total("seconds"))
++		found.append(QStringLiteral("The player's screen was drawn %1 times a second while %2 pictures a second arrived: "
++			"pictures wait for the screen, and %3 were thrown away undrawn.")
++			.arg(Whole(hz.typical)).arg(Whole(fps.typical)).arg(Whole(total("browser_dropped"))));
++	else if(decoded > 0 && total("browser_dropped") > decoded * 0.01)
++		found.append(QStringLiteral("The browser threw away %1 of %2 decoded pictures without drawing them.")
++			.arg(Whole(total("browser_dropped"))).arg(Whole(decoded)));
++	if(total("seconds_hidden") >= 0.5)
++		found.append(QStringLiteral("The player's page was hidden for %1 seconds (another tab or window in front). Browsers slow a hidden page down.")
++			.arg(Whole(total("seconds_hidden"))));
++	if(total("seconds_software") > 0 && total("seconds_software") >= total("seconds_hardware"))
++		found.append(QStringLiteral("The browser decoded the picture in software, not with the graphics chip, which takes longer."));
++	if(found.isEmpty())
++		t << "  Nothing: no lost pictures or packets, no freezes, no long waits.\n";
++	for(const QString &f : std::as_const(found))
++		t << "  - " << f << "\n";
++
++	// ---------------------------------------------------------------------------
++	heading(QStringLiteral("4. The whole session in numbers"));
++	t << "  From the PS5: " << Whole(total("ps5_frames")) << " pictures; " << Whole(total("ps5_frames_lost")) << " never arrived, "
++		<< Whole(total("ps5_frames_rebuilt")) << " were rebuilt.\n";
++	t << "  To the browser: " << Whole(total("mac_frames_sent")) << " pictures, " << Whole(total("mac_keyframes_sent")) << " of them keyframes; "
++		<< Whole(total("mac_keyframes_asked")) << " keyframes asked from the PS5, " << Whole(total("mac_frames_held_back"))
++		<< " pictures held back while waiting for one.\n";
++	t << "  In the browser: " << Whole(total("browser_packets")) << " video packets, " << Whole(total("browser_packets_lost")) << " lost; "
++		<< Whole(total("browser_decoded")) << " pictures decoded, " << Whole(total("browser_shown")) << " drawn, "
++		<< Whole(total("browser_dropped")) << " thrown away; froze " << Times(total("browser_freezes")) << ".\n";
++	t << "  Sound in the browser: " << Whole(total("browser_audio_packets")) << " packets, " << Whole(total("browser_audio_lost")) << " lost.\n";
++	t << "  From the browser's keyboard and mouse: " << Whole(total("mac_inputs")) << " messages.\n";
++	const Numbers ps5_mbps = Of(QStringLiteral("ps5_mbps"));
++	const Numbers sent_mbps = Of(QStringLiteral("mac_mbps_sent"));
++	if(ps5_mbps.count && sent_mbps.count)
++		t << "  Data rate: typically " << Ms(ps5_mbps.typical) << " Mbit/s from the PS5 and " << Ms(sent_mbps.typical) << " Mbit/s to the browser.\n";
++
++	// ---------------------------------------------------------------------------
++	heading(QStringLiteral("5. What the bridge said"));
++	if(events.isEmpty())
++		t << "  Nothing.\n";
++	for(const QString &e : std::as_const(events))
++		t << "  " << e << "\n";
++	t.flush();
++	out.close();
++	qCInfo(chiakiBridge).noquote() << "The browser session's recording is complete:" << name;
++	emit Finished(last_file, name);
++}
++
++void BridgeRecorder::Prune(const QString &dir)
++{
++	// names carry the date and time, so their order is the sessions' order
++	QDir d(dir);
++	QStringList tables = d.entryList({ QStringLiteral("browser_play_*.csv") }, QDir::Files, QDir::Name);
++	while(tables.size() >= KEEP_SESSIONS)
++	{
++		const QString oldest = tables.takeFirst();
++		QString summary = oldest;
++		summary.chop(4);
++		summary += QStringLiteral("_summary.txt");
++		d.remove(oldest);
++		d.remove(summary);
++	}
++}
+diff --git a/gui/src/streamsession.cpp b/gui/src/streamsession.cpp
+index 5e2a0db..22f7a78 100755
+--- a/gui/src/streamsession.cpp
++++ b/gui/src/streamsession.cpp
+@@ -2967,13 +2967,66 @@ void StreamSession::BridgeRequestKeyframe()
+ 	chiaki_mutex_unlock(&stream_connection->feedback_sender_mutex);
+ }
+ 
++BridgeLinkSample StreamSession::BridgeTakeLinkSample()
++{
++	BridgeLinkSample s;
++	s.frames_recovered = bridge_frames_recovered.exchange(0);
++	s.frames_lost = bridge_frames_lost.exchange(0);
++	const int decoded = bridge_decode_count.exchange(0);
++	const qint64 decode_sum_us = bridge_decode_sum_us.exchange(0), decode_max_us = bridge_decode_max_us.exchange(0);
++	if(decoded > 0)
++	{
++		s.decode_avg_ms = decode_sum_us / 1000.0 / decoded;
++		s.decode_max_ms = decode_max_us / 1000.0;
++	}
++	// The PS5 acknowledges this computer's reliable packets (about one a second goes out even
++	// when nothing is pressed): how long that took since the last sample. The two totals are
++	// only ever read here, for this recording.
++	const ChiakiTakion *takion = &session.stream_connection.takion;
++	const quint64 ack_sum_us = takion->ack_rtt_sum_us, ack_count = takion->ack_rtt_count;
++	if(ack_count > bridge_ack_count && ack_sum_us >= bridge_ack_sum_us)
++		s.answer_ms = (ack_sum_us - bridge_ack_sum_us) / 1000.0 / (ack_count - bridge_ack_count);
++	bridge_ack_sum_us = ack_sum_us;
++	bridge_ack_count = ack_count;
++	// the same for the time a picture's packets take to come in
++	const quint64 collect_sum_us = session.stream_connection.frame_collect_sum_us, collect_count = session.stream_connection.frame_collect_count;
++	if(collect_count > bridge_collect_count && collect_sum_us >= bridge_collect_sum_us)
++		s.collect_ms = (collect_sum_us - bridge_collect_sum_us) / 1000.0 / (collect_count - bridge_collect_count);
++	bridge_collect_sum_us = collect_sum_us;
++	bridge_collect_count = collect_count;
++	s.bitrate_mbps = session.stream_connection.measured_bitrate;
++	s.packet_loss = average_packet_loss;
++	s.connect_rtt_ms = session.rtt_us / 1000.0;
++	s.mtu_in = static_cast<int>(session.mtu_in);
++	s.mtu_out = static_cast<int>(session.mtu_out);
++	s.width = static_cast<int>(session.connect_info.video_profile.width);
++	s.height = static_cast<int>(session.connect_info.video_profile.height);
++	s.fps = static_cast<int>(session.connect_info.video_profile.max_fps);
++	s.bitrate_kbps = static_cast<int>(session.connect_info.video_profile.bitrate);
++	return s;
++}
++
+ bool StreamSession::BridgeVideoSampleCb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user)
+ {
+ 	StreamSession *self = static_cast<StreamSession *>(user);
++	if(frame_recovered)
++		self->bridge_frames_recovered++;
++	if(frames_lost > 0)
++		self->bridge_frames_lost += frames_lost;
+ 	// to the browser first: the decoder here must not get the chance to change the buffer
+ 	if(BridgeHost *bridge = BridgeHost::Instance())
+ 		bridge->PushVideo(buf, buf_size);
+-	return chiaki_ffmpeg_decoder_video_sample_cb(buf, buf_size, frames_lost, frame_recovered, self->ffmpeg_decoder);
++	// this computer's own decoder, timed for the recording: the next picture waits while it works
++	const uint64_t before_us = chiaki_time_now_monotonic_us();
++	const bool ok = chiaki_ffmpeg_decoder_video_sample_cb(buf, buf_size, frames_lost, frame_recovered, self->ffmpeg_decoder);
++	const qint64 took_us = static_cast<qint64>(chiaki_time_now_monotonic_us() - before_us);
++	self->bridge_decode_sum_us += took_us;
++	self->bridge_decode_count++;
++	qint64 max_us = self->bridge_decode_max_us.load();
++	while(took_us > max_us && !self->bridge_decode_max_us.compare_exchange_weak(max_us, took_us))
++	{
++	}
++	return ok;
+ }
+ 
+ void StreamSession::BridgeAudioHeaderCb(ChiakiAudioHeader *header, void *user)
+diff --git a/lib/include/chiaki/streamconnection.h b/lib/include/chiaki/streamconnection.h
+index 56ec7b6..992fbd4 100644
+--- a/lib/include/chiaki/streamconnection.h
++++ b/lib/include/chiaki/streamconnection.h
+@@ -78,6 +78,13 @@ typedef struct chiaki_stream_connection_t
+ 	char *remote_disconnect_reason;
+ 
+ 	double measured_bitrate;
++	/**
++	 * How long the packets of one picture took to come in, from the first packet to the
++	 * picture being handed on: totals since the stream started. Written on the receiving
++	 * thread; read elsewhere only for a recording.
++	 */
++	uint64_t frame_collect_sum_us;
++	uint64_t frame_collect_count;
+ } ChiakiStreamConnection;
+ 
+ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_init(ChiakiStreamConnection *stream_connection, ChiakiSession *session, double packet_loss_max);
+diff --git a/lib/include/chiaki/takion.h b/lib/include/chiaki/takion.h
+index b8e4415..bc3aba0 100644
+--- a/lib/include/chiaki/takion.h
++++ b/lib/include/chiaki/takion.h
+@@ -164,6 +164,13 @@ typedef struct chiaki_takion_t
+ 	 */
+ 	bool send_buffer_active;
+ 	ChiakiMutex send_buffer_active_mutex;
++	/**
++	 * How long the console took to acknowledge reliable packets that were sent once (a round
++	 * trip): totals since the connection started. Written under send_buffer's mutex; read
++	 * without it, for a recording only.
++	 */
++	uint64_t ack_rtt_sum_us;
++	uint64_t ack_rtt_count;
+ 
+ 	ChiakiTakionCallback cb;
+ 	void *cb_user;
+diff --git a/lib/include/chiaki/videoreceiver.h b/lib/include/chiaki/videoreceiver.h
+index 6462311..847eb1f 100644
+--- a/lib/include/chiaki/videoreceiver.h
++++ b/lib/include/chiaki/videoreceiver.h
+@@ -38,6 +38,7 @@ typedef struct chiaki_video_receiver_t
+ 	ChiakiMutex waiting_for_idr_mutex;
+ 	bool waiting_for_idr;
+ 	uint64_t idr_request_last_ms; // when the IDR being waited for was last requested
++	uint64_t frame_first_packet_us; // when the first packet of the frame being filled came
+ 	ChiakiMutex frames_lost_mutex;
+ } ChiakiVideoReceiver;
+ 
+diff --git a/lib/src/streamconnection.c b/lib/src/streamconnection.c
+index afa1a60..ed788eb 100644
+--- a/lib/src/streamconnection.c
++++ b/lib/src/streamconnection.c
+@@ -93,6 +93,8 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_init(ChiakiStreamConnecti
+ 	stream_connection->video_receiver = NULL;
+ 	stream_connection->audio_receiver = NULL;
+ 	stream_connection->haptics_receiver = NULL;
++	stream_connection->frame_collect_sum_us = 0;
++	stream_connection->frame_collect_count = 0;
+ 
+ 	err = chiaki_mutex_init(&stream_connection->feedback_sender_mutex, false);
+ 	if(err != CHIAKI_ERR_SUCCESS)
+diff --git a/lib/src/takion.c b/lib/src/takion.c
+index 9916009..f22f7da 100644
+--- a/lib/src/takion.c
++++ b/lib/src/takion.c
+@@ -232,6 +232,8 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
+ 	takion->tag_remote = 0;
+ 
+ 	takion->send_buffer_active = false;
++	takion->ack_rtt_sum_us = 0;
++	takion->ack_rtt_count = 0;
+ 	ret = chiaki_mutex_init(&takion->send_buffer_active_mutex, false);
+ 	if(ret != CHIAKI_ERR_SUCCESS)
+ 		goto error_seq_num_local_mutex;
+diff --git a/lib/src/takionsendbuffer.c b/lib/src/takionsendbuffer.c
+index 0d7f756..82bf778 100644
+--- a/lib/src/takionsendbuffer.c
++++ b/lib/src/takionsendbuffer.c
+@@ -20,6 +20,7 @@ struct chiaki_takion_send_buffer_packet_t
+ 	ChiakiSeqNum32 seq_num;
+ 	uint64_t tries;
+ 	uint64_t last_send_ms; // chiaki_time_now_monotonic_ms()
++	uint64_t first_send_us; // chiaki_time_now_monotonic_us()
+ 	uint8_t *buf;
+ 	size_t buf_size;
+ }; // ChiakiTakionSendBufferPacket
+@@ -107,7 +108,8 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_buffer_push(ChiakiTakionSendBuf
+ 	ChiakiTakionSendBufferPacket *packet = &send_buffer->packets[send_buffer->packets_count++];
+ 	packet->seq_num = seq_num;
+ 	packet->tries = 0;
+-	packet->last_send_ms = chiaki_time_now_monotonic_ms();
++	packet->first_send_us = chiaki_time_now_monotonic_us();
++	packet->last_send_ms = packet->first_send_us / 1000;
+ 	packet->buf = buf;
+ 	packet->buf_size = buf_size;
+ 
+@@ -138,10 +140,13 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_buffer_ack(ChiakiTakionSendBuff
+ 	size_t i;
+ 	size_t shift = 0; // amount to shift back
+ 	size_t shift_start = SIZE_MAX;
++	uint64_t newest_once_us = 0; // of the packets acknowledged here that were sent once, the last one sent
+ 	for(i=0; i<send_buffer->packets_count; i++)
+ 	{
+ 		if(send_buffer->packets[i].seq_num == seq_num || chiaki_seq_num_32_lt(send_buffer->packets[i].seq_num, seq_num))
+ 		{
++			if(send_buffer->packets[i].tries == 0 && send_buffer->packets[i].first_send_us > newest_once_us)
++				newest_once_us = send_buffer->packets[i].first_send_us;
+ 			if(acked_seq_nums && acked_seq_nums_count)
+ 				acked_seq_nums[(*acked_seq_nums_count)++] = send_buffer->packets[i].seq_num;
+ 
+@@ -182,6 +187,17 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_buffer_ack(ChiakiTakionSendBuff
+ 		send_buffer->packets_count -= shift;
+ 	}
+ 
++	if(newest_once_us && send_buffer->takion)
++	{
++		// a packet that was never sent again: from sending it to this acknowledgement is one round trip
++		uint64_t now_us = chiaki_time_now_monotonic_us();
++		if(now_us >= newest_once_us)
++		{
++			send_buffer->takion->ack_rtt_sum_us += now_us - newest_once_us;
++			send_buffer->takion->ack_rtt_count++;
++		}
++	}
++
+ 	CHIAKI_LOGV(send_buffer->log, "Acked seq num %#llx from Takion Send Buffer", (unsigned long long)seq_num);
+ 
+ 	chiaki_mutex_unlock(&send_buffer->mutex);
+diff --git a/lib/src/videoreceiver.c b/lib/src/videoreceiver.c
+index c20c9b6..9fa26d8 100644
+--- a/lib/src/videoreceiver.c
++++ b/lib/src/videoreceiver.c
+@@ -55,6 +55,7 @@ CHIAKI_EXPORT void chiaki_video_receiver_init(ChiakiVideoReceiver *video_receive
+ 
+ 	video_receiver->frames_lost = 0;
+ 	video_receiver->frames_lost_total = 0;
++	video_receiver->frame_first_packet_us = 0;
+ 	memset(video_receiver->reference_frames, -1, sizeof(video_receiver->reference_frames));
+ 	chiaki_bitstream_init(&video_receiver->bitstream, video_receiver->log, video_receiver->session->connect_info.video_profile.codec);
+ 	chiaki_mutex_init(&video_receiver->waiting_for_idr_mutex, false);
+@@ -199,6 +200,7 @@ CHIAKI_EXPORT void chiaki_video_receiver_av_packet(ChiakiVideoReceiver *video_re
+ 		}
+ 
+ 		video_receiver->frame_index_cur = frame_index;
++		video_receiver->frame_first_packet_us = chiaki_time_now_monotonic_us();
+ 		err = chiaki_frame_processor_alloc_frame(&video_receiver->frame_processor, packet);
+ 		if(err != CHIAKI_ERR_SUCCESS)
+ 			CHIAKI_LOGW(video_receiver->log, "Video receiver could not allocate frame for packet.");
+@@ -325,6 +327,17 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
+ 		}
+ 	}
+ 
++	if(succ && video_receiver->frame_first_packet_us)
++	{
++		// for a recording: from this picture's first packet to all of it being here
++		uint64_t now_us = chiaki_time_now_monotonic_us();
++		if(now_us >= video_receiver->frame_first_packet_us)
++		{
++			video_receiver->session->stream_connection.frame_collect_sum_us += now_us - video_receiver->frame_first_packet_us;
++			video_receiver->session->stream_connection.frame_collect_count++;
++		}
++	}
++
+ 	if(succ && video_receiver->session->video_sample_cb)
+ 	{
+ 		bool cb_succ = video_receiver->session->video_sample_cb(frame, frame_size, video_receiver->frames_lost, recovered, video_receiver->session->video_sample_cb_user);
