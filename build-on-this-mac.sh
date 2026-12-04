@@ -15,6 +15,7 @@ set -euo pipefail
 REPO="${CHIAKI_BUILD_REPO:-https://github.com/Tanish047/chiaki-ng.git}"
 BRANCH="${CHIAKI_BUILD_BRANCH:-bridge}"
 PATCH_SHA="2800d795eaf41be75bef2021445aaa070ee8625483609380960386126bb4e471"
+RECORDER_SHA="021b99332cbe3b599f5be92fc4d58fd9521a3e3ccb082f12f0d3e76a9da10726"
 WORK="$HOME/chiaki-ng-build"
 LOG="$WORK/build.log"
 CI_MODE="${CHIAKI_BUILD_CI:-0}" # 1: a test run on a build machine, nobody at the keyboard
@@ -117,6 +118,15 @@ else
 	git apply --exclude=.github/workflows/build-browser-play-macos.yml chiaki-ng-browser-play.patch
 	echo "Browser play is added ($(git rev-parse --short HEAD))."
 fi
+# The session recorder, an addition to browser play for the Mac: every browser session is
+# written down, one line a second, to find where delay comes from (BROWSER_PLAY.md).
+if [ -f gui/src/bridgerecorder.cpp ]; then
+	echo "The session recorder is already part of this version."
+else
+	echo "$RECORDER_SHA  chiaki-ng-browser-play-recorder.patch" | shasum -a 256 -c - || fail "the session recorder patch is not the expected one."
+	git apply chiaki-ng-browser-play-recorder.patch
+	echo "The session recorder is added."
+fi
 
 SDL="$WORK/sdl"
 if [ ! -f "$SDL/lib/libSDL2-2.0.0.dylib" ] || [ ! -f "$SDL/lib/libSDL3.dylib" ]; then
@@ -210,4 +220,5 @@ trap - ERR
 
 say "Done at $(date '+%H:%M'). chiaki-ng with browser play ($VERSION) is in $(dirname "$DEST")."
 echo "On the Desktop: \"Start chiaki-ng with browser play\" and \"Make a free link for another network\"."
+echo "Every browser session is recorded, to find where delay comes from: \"Show recordings\" in the browser play window opens the folder."
 echo "Next: the \"Host the game\" guide, from step 2 (Switch on Remote Play)."
