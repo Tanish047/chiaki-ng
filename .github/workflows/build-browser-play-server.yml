@@ -59,7 +59,7 @@ jobs:
         continue-on-error: true
         run: |
           systemctl is-active ps5-bridge-link
-          for i in $(seq 1 30); do L="$(head -n 1 ~/.config/ps5-bridge/link.txt 2>/dev/null || true)"; [ -n "$L" ] && break; sleep 2; done
+          for i in $(seq 1 60); do L="$(head -n 1 ~/.config/ps5-bridge/link.txt 2>/dev/null || true)"; [ -n "$L" ] && break; sleep 2; done
           echo "link: $L"
           test -n "$L"
           curl -fsS --retry 5 --retry-delay 3 --retry-all-errors "$L/api/status"
