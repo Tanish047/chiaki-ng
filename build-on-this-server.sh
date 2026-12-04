@@ -21,7 +21,7 @@ set -euo pipefail
 REPO="${CHIAKI_BUILD_REPO:-https://github.com/Tanish047/chiaki-ng.git}"
 BRANCH="${CHIAKI_BUILD_BRANCH:-bridge}"
 PATCH_SHA="2800d795eaf41be75bef2021445aaa070ee8625483609380960386126bb4e471"
-SERVER_PATCH_SHA="54b4349c7d515b67de48f17e8cfd69a752678b5daaabf87f60d824cffb2567e4"
+SERVER_PATCH_SHA="f1186dc7824b655bb7fe21fde980ee007bddf3c3c8c6d089adb99db24e41d1a3"
 WORK="$HOME/ps5-bridge-build"
 LOG="$WORK/build.log"
 CI_MODE="${CHIAKI_BUILD_CI:-0}" # 1: a test run on a build machine, nobody at the keyboard
@@ -106,7 +106,7 @@ $SUDO env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install "${A
 	python3 python3-protobuf protobuf-compiler \
 	qt6-base-dev libgl1-mesa-dev \
 	libsdl2-dev libavcodec-dev libavutil-dev libavformat-dev libopus-dev \
-	libssl-dev libjson-c-dev libminiupnpc-dev zlib1g-dev
+	libssl-dev libjson-c-dev libminiupnpc-dev libevent-dev zlib1g-dev
 QT_VERSION="$(dpkg-query -W -f='${Version}' qt6-base-dev 2>/dev/null || true)"
 echo "Qt from Ubuntu: ${QT_VERSION:-unknown}"
 
@@ -300,6 +300,9 @@ Wants=network-online.target
 [Service]
 User=$RUN_USER
 Environment=HOME=$RUN_HOME
+Environment=XDG_RUNTIME_DIR=/run/ps5-bridge
+RuntimeDirectory=ps5-bridge
+RuntimeDirectoryMode=0700
 WorkingDirectory=$RUN_HOME
 ExecStart=/usr/local/bin/ps5-bridge run
 Restart=always
@@ -404,15 +407,23 @@ if [ -n "$LINK" ]; then
 	echo "  This free address is a new one whenever the server or the link service restarts."
 	echo "  The current one, any time:   ps5-bridge show"
 else
-	echo "         ps5-bridge show     (the free https address was not ready yet; try it in a minute)"
+	if [ "$LINK_OK" != 1 ]; then
+		echo "         ps5-bridge show     (no free https address: cloudflared could not be installed)"
+	elif [ "$HAVE_SYSTEMD" = 1 ]; then
+		echo "         ps5-bridge show     (the free https address was not ready yet; try it in a minute)"
+	else
+		echo "         ps5-bridge show     (the free https address is there once ps5-bridge-link is running too)"
+	fi
 	echo "         PIN:   $PIN_NOW"
 fi
 [ -n "$PUBLIC_IP" ] && echo "  Without https (works, but the mouse is less smooth and Esc is not captured):  http://$PUBLIC_IP:$PORT"
-cat <<EOF
-
-  Settings (picture size, bitrate, idle time):  $CONF
-  After changing them:                          sudo systemctl restart ps5-bridge
-  What it is doing right now:                   journalctl -u ps5-bridge -f
-  The keys and mouse mapping:                   $RUN_HOME/ps5_kbm_settings.toml
-  This run's log:                               $LOG
-EOF
+echo
+echo "  Settings (picture size, bitrate, idle time):  $CONF"
+if [ "$HAVE_SYSTEMD" = 1 ]; then
+	echo "  After changing them:                          sudo systemctl restart ps5-bridge"
+	echo "  What it is doing right now:                   journalctl -u ps5-bridge -f"
+else
+	echo "  After changing them:                          stop ps5-bridge (Ctrl+C) and start it again"
+fi
+echo "  The keys and mouse mapping:                   $RUN_HOME/ps5_kbm_settings.toml"
+echo "  This run's log:                               $LOG"
