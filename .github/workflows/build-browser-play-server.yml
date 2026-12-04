@@ -1,0 +1,71 @@
+# Runs the one-line server install from BROWSER_PLAY_SERVER.md on real Ubuntu 24.04 machines,
+# Arm (what Oracle Cloud's free Ampere server is) and Intel/AMD, and checks what it leaves
+# behind: the program, the service, the page, the PIN check and the program's own check.
+name: Browser play server (ps5-bridge) on Ubuntu
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [bridge]
+    paths:
+      - build-on-this-server.sh
+      - chiaki-ng-browser-play-server.patch
+      - chiaki-ng-browser-play.patch
+      - .github/workflows/build-browser-play-server.yml
+
+concurrency:
+  group: browser-play-server-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  one-line-install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - name: The line from the guide
+        run: |
+          uname -m
+          CHIAKI_BUILD_CI=1 bash -c "$(curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/build-on-this-server.sh)"
+
+      - name: What the server has afterwards
+        run: |
+          set -ex
+          test -x /usr/local/bin/ps5-bridge
+          file /usr/local/bin/ps5-bridge
+          systemctl is-enabled ps5-bridge
+          systemctl is-active ps5-bridge
+          curl -fsS http://127.0.0.1:8090/api/status | grep '"ondemand":true'
+          test "$(curl -fsS http://127.0.0.1:8090/ | grep -c RTCPeerConnection)" -ge 1
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST --data 000000 http://127.0.0.1:8090/api/session)" = 401
+          PIN="$(awk -F= '$1=="pin" {print $2}' ~/.config/ps5-bridge/server.ini)"
+          curl -fsS -X POST --data "$PIN" http://127.0.0.1:8090/api/session | grep -c 'H264/90000'
+          printf '%s\nh265 level-id=153;profile-id=1;tier-flag=0;tx-mode=SRST' "$PIN" | curl -fsS -X POST --data-binary @- http://127.0.0.1:8090/api/session | grep -c 'H265/90000'
+          ps5-bridge show
+          ps5-bridge check
+          sudo systemctl restart ps5-bridge
+          sleep 4
+          systemctl is-active ps5-bridge
+          curl -fsS http://127.0.0.1:8090/api/status
+          sudo systemctl stop ps5-bridge
+          sudo journalctl -u ps5-bridge -n 5 --no-pager | grep -c Stopping
+          sudo systemctl start ps5-bridge
+
+      - name: The free https address
+        continue-on-error: true
+        run: |
+          systemctl is-active ps5-bridge-link
+          for i in $(seq 1 30); do L="$(head -n 1 ~/.config/ps5-bridge/link.txt 2>/dev/null || true)"; [ -n "$L" ] && break; sleep 2; done
+          echo "link: $L"
+          test -n "$L"
+          curl -fsS --retry 5 --retry-delay 3 --retry-all-errors "$L/api/status"
+
+      - name: Logs
+        if: always()
+        run: |
+          tail -n 60 ~/ps5-bridge-build/build.log || true
+          sudo journalctl -u ps5-bridge -n 40 --no-pager || true
+          sudo journalctl -u ps5-bridge-link -n 20 --no-pager || true
