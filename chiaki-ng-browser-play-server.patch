@@ -1,9 +1,9 @@
 diff --git a/BROWSER_PLAY_SERVER.md b/BROWSER_PLAY_SERVER.md
 new file mode 100644
-index 0000000..14e5dfc
+index 0000000..81a876c
 --- /dev/null
 +++ b/BROWSER_PLAY_SERVER.md
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,104 @@
 +# Browser play from a server (ps5-bridge)
 +
 +`ps5-bridge` is browser play (see BROWSER_PLAY.md) for a computer without a screen: a cloud
@@ -30,7 +30,7 @@ index 0000000..14e5dfc
 +
 +It installs Ubuntu's packages, builds `ps5-bridge`, checks it, installs it as a service that
 +starts with the computer, and makes a free https address for the player (a Cloudflare quick
-+tunnel; the game's picture does not pass through it). It takes 10 to 25 minutes.
++tunnel; the game's picture does not pass through it). It takes 5 to 15 minutes.
 +
 +Then, once:
 +
@@ -92,8 +92,9 @@ index 0000000..14e5dfc
 +    cmake -S . -B build -G Ninja -DCHIAKI_ENABLE_GUI=OFF -DCHIAKI_ENABLE_SERVER=ON
 +    ninja -C build ps5-bridge
 +
-+It needs Qt 6 (Core, Gui, Widgets, Concurrent, Network), SDL2, FFmpeg's libavcodec and
-+libavutil, Opus, OpenSSL, json-c and miniupnpc. It does not need Qt Quick or libplacebo.
++It needs Qt 6 (Core, Gui, Widgets, Concurrent, Network), SDL2, FFmpeg's libavcodec, libavutil
++and libavformat, Opus, OpenSSL, json-c, miniupnpc and libevent. It does not need Qt Quick or
++libplacebo. The exact Ubuntu packages are the ones `build-on-this-server.sh` installs.
 +
 +## Tests
 +
