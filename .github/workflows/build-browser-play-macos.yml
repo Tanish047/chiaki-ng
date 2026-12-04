@@ -42,6 +42,14 @@ jobs:
           git apply --exclude=.github/workflows/build-browser-play-macos.yml chiaki-ng-browser-play.patch
           git status --short | head -40
 
+      # The session recorder is a second patch on top of browser play, for the Mac version only
+      # (BROWSER_PLAY.md, "Finding where delay comes from"). The tests below include it.
+      - name: Apply the session recorder (chiaki-ng-browser-play-recorder.patch)
+        run: |
+          echo "021b99332cbe3b599f5be92fc4d58fd9521a3e3ccb082f12f0d3e76a9da10726  chiaki-ng-browser-play-recorder.patch" | shasum -a 256 -c -
+          git apply chiaki-ng-browser-play-recorder.patch
+          test -f gui/src/bridgerecorder.cpp
+
       - name: Install protobuf
         run: |
           pip3 install --user 'protobuf>=5,<6' --break-system-packages
@@ -238,6 +246,10 @@ jobs:
           done
           test -f "$app/Contents/MacOS/libSDL3.dylib"
           test -f "$app/Contents/MacOS/libSDL2-2.0.0.dylib"
+          if ! grep -a -q "Show recordings" "$app/Contents/MacOS/chiaki"; then
+            echo "the session recorder should be in the installed app"; exit 1
+          fi
+          echo "the session recorder is in the app"
           if otool -L "$app/Contents/MacOS/chiaki" | grep -iE 'datachannel|juice|srtp|usrsctp'; then
             echo "the bridge's libraries should be built into the program"; exit 1
           fi
