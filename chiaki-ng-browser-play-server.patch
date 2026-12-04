@@ -1,0 +1,3574 @@
+diff --git a/BROWSER_PLAY_SERVER.md b/BROWSER_PLAY_SERVER.md
+new file mode 100644
+index 0000000..14e5dfc
+--- /dev/null
++++ b/BROWSER_PLAY_SERVER.md
+@@ -0,0 +1,103 @@
++# Browser play from a server (ps5-bridge)
++
++`ps5-bridge` is browser play (see BROWSER_PLAY.md) for a computer without a screen: a cloud
++server, or a small Linux box next to the router. It connects to the PS5 over the network and
++plays it in a web browser, with the browser's keyboard and mouse. No Mac is needed next to
++the PS5.
++
++What is different from browser play inside chiaki-ng:
++
++- **Nothing is shown or played on the server.** The PS5's video and sound are passed on to
++  the browser as they arrive; the server decodes nothing.
++- **The PS5 is connected on demand.** Nobody sits at the server, so the PS5 is woken and
++  connected when a browser gives the PIN, and let go 60 seconds after the browser has left.
++  While nobody plays, no stream runs and no data is used.
++- **H.265 where the browser can play it.** The page tells the server whether the browser
++  decodes H.265 over WebRTC (Chrome and Edge on a device with H.265 hardware decoding, Safari).
++  If it does, the PS5 is asked for H.265, otherwise for H.264.
++
++## Install
++
++On Ubuntu 24.04 (Arm or Intel/AMD), signed in over SSH:
++
++    bash -c "$(curl -fsSL https://raw.githubusercontent.com/Tanish047/chiaki-ng/bridge/build-on-this-server.sh)"
++
++It installs Ubuntu's packages, builds `ps5-bridge`, checks it, installs it as a service that
++starts with the computer, and makes a free https address for the player (a Cloudflare quick
++tunnel; the game's picture does not pass through it). It takes 10 to 25 minutes.
++
++Then, once:
++
++    ps5-bridge setup
++
++and for the link and the PIN:
++
++    ps5-bridge show
++
++## How the server reaches the PS5
++
++`ps5-bridge setup` asks which way:
++
++1. **Direct.** The home's router forwards UDP 9302, UDP and TCP 9295, UDP 9296 and UDP 9297
++   to the PS5 (a PS4: UDP 987 instead of 9302). The server is paired with the PS5 the usual
++   way: the account's Account-ID and the eight digits from Settings > System > Remote Play >
++   Link Device. This needs a home connection with its own public address.
++2. **PlayStation Network.** Sign in once (the address to open is shown; the password is typed
++   on Sony's page, never on the server). Sony's servers introduce the server and the PS5 to
++   each other and the stream then runs directly between them. No router settings, but it does
++   not work on every home network.
++
++On the PS5: Settings > System > Remote Play > Enable Remote Play, and under Power Saving >
++Features Available in Rest Mode: Stay Connected to the Internet and Enable Turning On PS5 from
++Network.
++
++## Settings
++
++`~/.config/ps5-bridge/server.ini`; after a change: `sudo systemctl restart ps5-bridge`.
++
++| | |
++|---|---|
++| `[stream] resolution` | 360, 540, 720 (default) or 1080 |
++| `[stream] fps` | 30 or 60 (default) |
++| `[stream] bitrate` | kbit/s, default 8000 |
++| `[stream] codec` | `auto` (H.265 for browsers that play it, default) or `h264` |
++| `[idle] seconds` | how long the PS5 is kept after the browser has left, default 60 |
++| `[idle] sleep_ps5` | `true`: the PS5 is put into rest mode then |
++| `[web] pin` | the six-digit PIN |
++| `[web] udp_first`, `udp_last` | the UDP ports for the picture, default 50000 to 50100 |
++| `[web] public_url` | a fixed address of your own, shown by `ps5-bridge show` |
++| `[ps5] passcode` | the PS5 user's four-digit login passcode, if it has one |
++
++Keys and mouse are mapped by `~/ps5_kbm_settings.toml`, the same file as in chiaki-ng
++(KEYBOARD_MOUSE.md).
++
++In a cloud provider's own firewall, UDP 50000 to 50100 should be allowed in (Oracle Cloud:
++the network's Security List, an Ingress Rule). Without it the picture still arrives from most
++home networks, but not from all.
++
++## What it is doing
++
++    journalctl -u ps5-bridge -f        the server
++    journalctl -u ps5-bridge-link -f   the free https address
++    ps5-bridge check                   checks the installation without a PS5
++
++## Building it yourself
++
++    cmake -S . -B build -G Ninja -DCHIAKI_ENABLE_GUI=OFF -DCHIAKI_ENABLE_SERVER=ON
++    ninja -C build ps5-bridge
++
++It needs Qt 6 (Core, Gui, Widgets, Concurrent, Network), SDL2, FFmpeg's libavcodec and
++libavutil, Opus, OpenSSL, json-c and miniupnpc. It does not need Qt Quick or libplacebo.
++
++## Tests
++
++- `bridge_selftest` sends H.264 and H.265 through a real WebRTC connection on the same
++  computer and compares every picture and every packet with what went in.
++- `bridge/test/server_test.js` runs `ps5-bridge` in a real Chrome with no PS5 behind it: the
++  PS5 is tried only while a browser is there, the page is told what the server is doing, and
++  the server lets go and ends cleanly.
++- `ps5-bridge check` makes a PS5 session the way the server does, without a screen or a sound
++  card, and takes it down again.
++
++None of these has a PS5 at the other end. The connection to a real PS5 uses chiaki-ng's own
++stream session, unchanged except that the picture and sound go to the browser only.
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5252f35..beb18f3 100755
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -40,6 +40,7 @@ else()
+ 	set(CHIAKI_BRIDGE_DEFAULT OFF)
+ endif()
+ option(CHIAKI_ENABLE_BRIDGE "Browser play: stream to a web browser over WebRTC and take its keyboard and mouse (--bridge)" ${CHIAKI_BRIDGE_DEFAULT})
++option(CHIAKI_ENABLE_SERVER "Browser play as a server without a screen (ps5-bridge). Needs neither Qt Quick nor libplacebo; can be built with CHIAKI_ENABLE_GUI=OFF" OFF)
+ tri_option(CHIAKI_USE_SYSTEM_JERASURE "Use system-provided jerasure instead of submodule" AUTO)
+ tri_option(CHIAKI_USE_SYSTEM_NANOPB "Use system-provided nanopb instead of submodule" AUTO)
+ tri_option(CHIAKI_USE_SYSTEM_CURL "Use system-provided curl instead of submodule. Has to be built with experimental WebSocket support!" OFF)
+@@ -256,7 +257,7 @@ else()
+ 	message(STATUS "Steamdeck native gyro and hatpics disabled")
+ endif()
+ 
+-if(CHIAKI_ENABLE_GUI)
++if(CHIAKI_ENABLE_GUI OR CHIAKI_ENABLE_SERVER)
+ 	find_package(SDL2 MODULE REQUIRED)
+ endif()
+ 
+@@ -296,6 +297,13 @@ if(CHIAKI_ENABLE_GUI)
+ 	add_subdirectory(gui)
+ endif()
+ 
++if(CHIAKI_ENABLE_SERVER)
++	if(NOT TARGET chiaki-bridge)
++		add_subdirectory(bridge)
++	endif()
++	add_subdirectory(server)
++endif()
++
+ if(CHIAKI_ENABLE_TESTS)
+ 	enable_testing()
+ 	add_subdirectory(test)
+diff --git a/bridge/CMakeLists.txt b/bridge/CMakeLists.txt
+index 1443c83..88a03b0 100644
+--- a/bridge/CMakeLists.txt
++++ b/bridge/CMakeLists.txt
+@@ -138,6 +138,8 @@ add_library(chiaki-bridge STATIC
+ 	src/bridge.cpp
+ 	src/h264.h
+ 	src/h264.cpp
++	src/h265.h
++	src/h265.cpp
+ 	src/input.h
+ 	src/input.cpp
+ 	${BRIDGE_GENERATED}/player_html.h)
+diff --git a/bridge/include/chiaki-bridge/bridge.h b/bridge/include/chiaki-bridge/bridge.h
+index 97c7cac..6fa35cd 100644
+--- a/bridge/include/chiaki-bridge/bridge.h
++++ b/bridge/include/chiaki-bridge/bridge.h
+@@ -3,15 +3,16 @@
+ // Browser bridge: plays a running chiaki-ng stream in a web browser and takes the browser's
+ // keyboard and mouse back.
+ //
+-// The PS5's video (H.264) and sound (Opus) are passed on to the browser exactly as they
+-// arrive, over WebRTC, without being decoded or encoded again. The browser's keys and mouse
++// The PS5's video (H.264 or H.265) and sound (Opus) are passed on to the browser exactly as
++// they arrive, over WebRTC, without being decoded or encoded again. The browser's keys and mouse
+ // come back over two WebRTC data channels and are handed to the application by name ("w",
+ // "left shift", "mouse_left"), the same names the keyboard and mouse settings file uses.
+ //
+ // The bridge also serves the player page and a small HTTP API on one port:
+ //   GET  /               the player page
+-//   GET  /api/status     {"stream": true|false, "viewer": true|false}
+-//   POST /api/session    body: the PIN. Answers {"id", "sdp" (the offer), "iceServers"}
++//   GET  /api/status     {"stream": true|false, "viewer": true|false, "ondemand", "note"}
++//   POST /api/session    body: the PIN, then optional lines saying what the browser can play
++//                        ("h265 <fmtp>"). Answers {"id", "sdp" (the offer), "iceServers"}
+ //   POST /api/answer?id= body: the browser's SDP answer
+ //   POST /api/close?id=  ends that browser's session
+ // Only one browser plays at a time; a new session with the right PIN replaces the old one.
+@@ -38,6 +39,12 @@ struct IceServer
+ 	std::string credential; // TURN only
+ };
+ 
++enum class VideoCodec
++{
++	H264,
++	H265
++};
++
+ struct Config
+ {
+ 	std::string bind_address = "0.0.0.0";
+@@ -58,6 +65,9 @@ struct Config
+ 	/// Wrong PINs in a row before the API refuses every PIN for lockout_s seconds.
+ 	int max_wrong_pins = 5;
+ 	int lockout_s = 30;
++	/// The stream is started for a browser when it connects (the server), instead of by
++	/// somebody at this computer. Only changes what the page says while there is no stream.
++	bool on_demand = false;
+ };
+ 
+ /// The public STUN servers used when Config::ice_servers is empty.
+@@ -91,6 +101,11 @@ struct Callbacks
+ 	std::function<void(const InputEvent &)> input;
+ 	/// A browser started or stopped playing. who: its address as seen by WebRTC.
+ 	std::function<void(bool playing, const std::string &who)> viewer;
++	/// A browser gave the right PIN and asks to play; browser_h265: it can play H.265.
++	/// Returns the codec its picture will have (the stream that is attached, or the one that
++	/// will be started for it). Not set: the attached stream's codec, H.264 without a stream.
++	/// Called on a bridge thread; it must not call back into the bridge.
++	std::function<VideoCodec(bool browser_h265)> choose_codec;
+ 	/// Things worth a line in the log.
+ 	std::function<void(const std::string &)> log;
+ };
+@@ -99,11 +114,12 @@ struct Stats
+ {
+ 	bool running = false;
+ 	bool stream = false;          // a stream is attached
++	std::string stream_codec;     // "H264" or "H265" while a stream is attached
+ 	bool viewer = false;          // a browser is connected
+ 	std::string viewer_address;   // "192.168.1.30:51234"
+ 	std::string connection_type;  // "direct", "relayed" or empty
+ 	double rtt_ms = -1.0;         // WebRTC round trip, -1 when not known
+-	std::string video_codec;      // what the browser accepted, "H264 640032"
++	std::string video_codec;      // what the browser accepted, "H264 640032", "H265 main L5.1"
+ 	uint64_t video_frames = 0;    // sent to the browser
+ 	uint64_t video_bytes = 0;
+ 	uint64_t keyframes = 0;
+@@ -135,11 +151,17 @@ class Bridge
+ 		std::vector<std::string> LocalUrls() const;
+ 
+ 		/// A stream is running (true) or ended (false). Media pushed while no stream is
+-		/// attached is ignored.
+-		void SetStreamAttached(bool attached);
+-		/// One sample as chiaki hands it to its decoder: H.264 Annex B. A sample holding only
+-		/// SPS and PPS (chiaki sends those first) is kept and put in front of keyframes.
++		/// attached is ignored. codec: what the console was asked for. Should the samples turn
++		/// out to be the other codec, the samples are believed. A browser that was offered
++		/// the other codec is told to connect again, which the page does by itself.
++		void SetStreamAttached(bool attached, VideoCodec codec = VideoCodec::H264);
++		/// One sample as chiaki hands it to its decoder: H.264 or H.265 Annex B. A sample
++		/// holding only the parameter sets (chiaki sends those first) is kept and put in front
++		/// of keyframes.
+ 		void PushVideoSample(const uint8_t *data, size_t size);
++		/// One line for whoever is at the browser ("Waking the PS5 ..."), shown until the next
++		/// one; empty takes it away. A browser that connects later gets it as well.
++		void Notify(const std::string &text);
+ 		/// chiaki's audio header: channels, sample rate, samples per channel in one packet.
+ 		void PushAudioHeader(unsigned channels, unsigned rate, unsigned frame_size);
+ 		/// One Opus packet as it came from the console.
+diff --git a/bridge/src/bridge.cpp b/bridge/src/bridge.cpp
+index fbb3f2c..1bd0df5 100644
+--- a/bridge/src/bridge.cpp
++++ b/bridge/src/bridge.cpp
+@@ -3,6 +3,7 @@
+ #include "chiaki-bridge/bridge.h"
+ 
+ #include "h264.h"
++#include "h265.h"
+ #include "input.h"
+ #include "player_html.h"
+ 
+@@ -126,6 +127,27 @@ std::string Trim(const std::string &s)
+ 	return s.substr(a, b - a);
+ }
+ 
++/// An fmtp value a browser reports for H.265 ("level-id=180;profile-id=1;tier-flag=0;tx-mode=SRST"),
++/// as far as it can be put into our own offer unchanged.
++bool PlainFmtp(const std::string &s)
++{
++	if(s.empty() || s.size() > 120)
++		return false;
++	for(unsigned char c : s)
++	{
++		const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
++			|| c == '=' || c == ';' || c == '-' || c == '_' || c == '.';
++		if(!ok)
++			return false;
++	}
++	return true;
++}
++
++const char *CodecName(VideoCodec codec)
++{
++	return codec == VideoCodec::H265 ? "H265" : "H264";
++}
++
+ bool ConstantTimeEqual(const std::string &a, const std::string &b)
+ {
+ 	if(a.size() != b.size())
+@@ -334,7 +356,8 @@ struct Viewer
+ 	std::shared_ptr<rtc::DataChannel> control; // ordered, reliable
+ 	std::shared_ptr<rtc::DataChannel> movement; // unordered, never resent
+ 
+-	std::vector<std::pair<int, std::string>> h264_offered; // payload type, profile-level-id
++	VideoCodec codec = VideoCodec::H264; // what this browser was offered
++	std::vector<std::pair<int, std::string>> video_offered; // payload type, what it stands for
+ 
+ 	std::atomic<bool> answered { false };
+ 	std::atomic<bool> video_open { false };
+@@ -378,8 +401,11 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+ 	std::shared_ptr<Viewer> viewer;
+ 
+ 	std::mutex stream_mutex;
+-	std::vector<uint8_t> video_header; // SPS and PPS from chiaki
+-	std::string profile_level_id;
++	VideoCodec stream_codec = VideoCodec::H264;
++	std::vector<uint8_t> video_header; // the parameter sets from chiaki (SPS and PPS; H.265: VPS too)
++	std::string profile_level_id;      // H.264, from the SPS
++	h265::ProfileTierLevel h265_ptl;   // H.265, from the SPS
++	std::string note;                  // Notify(): the line the page shows
+ 	unsigned audio_rate = 48000;
+ 	unsigned audio_frame_size = 480;
+ 	std::atomic<bool> stream { false };
+@@ -557,7 +583,8 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+ 		return false;
+ 	}
+ 
+-	/// code tells the page what happened: "replaced", "local", "stopped", "failed", "closed".
++	/// code tells the page what happened: "replaced", "local", "stopped", "failed", "closed",
++	/// "codec" (the stream has the other codec: the page connects again by itself).
+ 	void CloseViewer(const std::shared_ptr<Viewer> &v, const char *why, const char *code = "closed")
+ 	{
+ 		if(!v || v->gone.exchange(true))
+@@ -584,9 +611,10 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+ 		}
+ 	}
+ 
+-	std::shared_ptr<Viewer> CreateViewer(std::string *offer, std::string *error)
++	std::shared_ptr<Viewer> CreateViewer(VideoCodec codec, const std::vector<std::string> &h265_fmtp, std::string *offer, std::string *error)
+ 	{
+ 		auto v = std::make_shared<Viewer>();
++		v->codec = codec;
+ 		v->id = RandomHex(16);
+ 		v->last_message_ms = NowMs();
+ 
+@@ -628,28 +656,62 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+ 		std::weak_ptr<Impl> weak_self = shared_from_this();
+ 		std::weak_ptr<Viewer> weak_v = v;
+ 
+-		// ----- video: H.264 as the console sends it -----
++		// ----- video: H.264 or H.265 as the console sends it -----
+ 		std::string stream_profile;
++		h265::ProfileTierLevel stream_ptl;
+ 		{
+ 			std::lock_guard<std::mutex> lock(stream_mutex);
+-			stream_profile = profile_level_id;
++			if(stream.load() && stream_codec == codec)
++			{
++				stream_profile = profile_level_id;
++				stream_ptl = h265_ptl;
++			}
+ 		}
+-		// The stream's own profile first, then the common ones: a browser answers with the
+-		// payload types it can decode, and its decoder reads the real profile from the SPS.
+-		std::vector<std::string> profiles;
+-		if(!stream_profile.empty())
+-			profiles.push_back(stream_profile);
+-		for(const char *p : { "640c1f", "4d001f", "42e01f" })
+-			if(std::find(profiles.begin(), profiles.end(), p) == profiles.end())
+-				profiles.push_back(p);
+-
+ 		rtc::Description::Video video_desc("video", rtc::Description::Direction::SendOnly);
+ 		int pt = 96;
+-		for(const std::string &p : profiles)
++		if(codec == VideoCodec::H265)
++		{
++			// What the browser itself says it can play, word for word, so that it accepts it
++			// whatever its rules for comparing levels are. A browser that named none gets
++			// Main and Main 10 at level 5.1; its decoder reads the real values from the stream.
++			std::vector<std::string> lines = h265_fmtp;
++			if(lines.empty())
++				lines = { "level-id=153;profile-id=1;tier-flag=0;tx-mode=SRST", "level-id=153;profile-id=2;tier-flag=0;tx-mode=SRST" };
++			// the stream's own profile first (Main unless it says otherwise)
++			const std::string own = "profile-id=" + std::to_string(stream_ptl.ok ? stream_ptl.profile : 1);
++			std::stable_sort(lines.begin(), lines.end(), [&own](const std::string &a, const std::string &b) {
++				const auto has = [&own](const std::string &s) {
++					const size_t at = s.find(own);
++					if(at == std::string::npos)
++						return false;
++					const size_t end = at + own.size();
++					return end == s.size() || s[end] == ';';
++				};
++				return has(a) && !has(b);
++			});
++			for(const std::string &line : lines)
++			{
++				video_desc.addH265Codec(pt, line);
++				v->video_offered.emplace_back(pt, line);
++				pt++;
++			}
++		}
++		else
+ 		{
+-			video_desc.addH264Codec(pt, "profile-level-id=" + p + ";packetization-mode=1;level-asymmetry-allowed=1");
+-			v->h264_offered.emplace_back(pt, p);
+-			pt++;
++			// The stream's own profile first, then the common ones: a browser answers with the
++			// payload types it can decode, and its decoder reads the real profile from the SPS.
++			std::vector<std::string> profiles;
++			if(!stream_profile.empty())
++				profiles.push_back(stream_profile);
++			for(const char *p : { "640c1f", "4d001f", "42e01f" })
++				if(std::find(profiles.begin(), profiles.end(), p) == profiles.end())
++					profiles.push_back(p);
++			for(const std::string &p : profiles)
++			{
++				video_desc.addH264Codec(pt, "profile-level-id=" + p + ";packetization-mode=1;level-asymmetry-allowed=1");
++				v->video_offered.emplace_back(pt, p);
++				pt++;
++			}
+ 		}
+ 		video_desc.addExtMap(rtc::Description::Entry::ExtMap(PLAYOUT_DELAY_EXT_ID, PLAYOUT_DELAY_URI));
+ 		const uint32_t video_ssrc = VIDEO_SSRC_BASE | (RandomU32() & 0xffffff);
+@@ -659,9 +721,12 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+ 		v->video = v->pc->addTrack(video_desc);
+ 
+ 		v->video_config = std::make_shared<rtc::RtpPacketizationConfig>(
+-			video_ssrc, "chiaki", static_cast<uint8_t>(v->h264_offered.front().first), rtc::H264RtpPacketizer::ClockRate);
+-		auto video_packetizer = std::make_shared<rtc::H264RtpPacketizer>(
+-			rtc::H264RtpPacketizer::Separator::StartSequence, v->video_config);
++			video_ssrc, "chiaki", static_cast<uint8_t>(v->video_offered.front().first), rtc::H264RtpPacketizer::ClockRate);
++		std::shared_ptr<rtc::RtpPacketizer> video_packetizer;
++		if(codec == VideoCodec::H265)
++			video_packetizer = std::make_shared<rtc::H265RtpPacketizer>(rtc::H265RtpPacketizer::Separator::StartSequence, v->video_config);
++		else
++			video_packetizer = std::make_shared<rtc::H264RtpPacketizer>(rtc::H264RtpPacketizer::Separator::StartSequence, v->video_config);
+ 		video_packetizer->addToChain(std::make_shared<rtc::RtcpSrReporter>(v->video_config));
+ 		video_packetizer->addToChain(std::make_shared<rtc::PliHandler>([weak_self, weak_v]() {
+ 			auto self = weak_self.lock();
+@@ -736,8 +801,16 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+ 		v->control->onOpen([weak_self, weak_v]() {
+ 			auto self = weak_self.lock();
+ 			auto vv = weak_v.lock();
+-			if(self && vv)
+-				Tell(vv, self->stream.load() ? "s 1" : "s 0");
++			if(!self || !vv)
++				return;
++			Tell(vv, self->stream.load() ? "s 1" : "s 0");
++			std::string text;
++			{
++				std::lock_guard<std::mutex> lock(self->stream_mutex);
++				text = self->note;
++			}
++			if(!text.empty())
++				Tell(vv, "n " + text);
+ 		});
+ 		v->control->onClosed([weak_self, weak_v]() {
+ 			auto self = weak_self.lock();
+@@ -834,21 +907,25 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+ 
+ 	bool ApplyAnswer(const std::shared_ptr<Viewer> &v, const std::string &sdp, std::string *error)
+ 	{
+-		// The browser's choice among the H.264 payload types offered, in our order of preference
++		// The browser's choice among the payload types offered, in our order of preference
++		const bool h265 = v->codec == VideoCodec::H265;
++		const std::string wanted = h265 ? " H265/90000" : " H264/90000";
+ 		std::set<int> answered_pts;
+ 		int playout_id = 0;
+ 		for(const std::string &line : SdpSection(sdp, "video"))
+ 		{
+ 			int id = 0;
+ 			char uri[256] = {};
+-			if(std::sscanf(line.c_str(), "a=rtpmap:%d H264/90000", &id) == 1)
++			if(line.rfind("a=rtpmap:", 0) == 0 && line.size() > wanted.size()
++				&& line.compare(line.size() - wanted.size(), wanted.size(), wanted) == 0
++				&& std::sscanf(line.c_str(), "a=rtpmap:%d ", &id) == 1)
+ 				answered_pts.insert(id);
+ 			else if(std::sscanf(line.c_str(), "a=extmap:%d %255s", &id, uri) == 2 && std::strcmp(uri, PLAYOUT_DELAY_URI) == 0)
+ 				playout_id = id;
+ 		}
+ 		int chosen = -1;
+ 		std::string chosen_profile;
+-		for(const auto &offered : v->h264_offered)
++		for(const auto &offered : v->video_offered)
+ 		{
+ 			if(answered_pts.count(offered.first))
+ 			{
+@@ -859,7 +936,9 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+ 		}
+ 		if(chosen < 0)
+ 		{
+-			*error = "This browser cannot play H.264 video over WebRTC";
++			*error = h265
++				? "This browser did not accept H.265 video over WebRTC"
++				: "This browser cannot play H.264 video over WebRTC";
+ 			return false;
+ 		}
+ 		try
+@@ -881,7 +960,16 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+ 				v->video_config->playoutDelayMin = 0;
+ 				v->video_config->playoutDelayMax = 0;
+ 			}
+-			v->codec_text = "H264 " + chosen_profile + (playout_id > 0 ? ", playout delay 0" : "");
++			if(h265)
++			{
++				// "level-id=153;profile-id=1;..." reads badly: say Main or Main 10
++				const bool main10 = chosen_profile.find("profile-id=2") != std::string::npos;
++				v->codec_text = std::string("H265 ") + (main10 ? "main 10" : "main");
++			}
++			else
++				v->codec_text = "H264 " + chosen_profile;
++			if(playout_id > 0)
++				v->codec_text += ", playout delay 0";
+ 		}
+ 		v->last_message_ms = NowMs();
+ 		v->answered = true;
+@@ -927,8 +1015,15 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+ 			if(!self)
+ 				return;
+ 			const auto v = self->CurrentViewer();
++			std::string text;
++			{
++				std::lock_guard<std::mutex> lock(self->stream_mutex);
++				text = self->note;
++			}
+ 			std::string body = std::string("{\"stream\":") + (self->stream.load() ? "true" : "false")
+-				+ ",\"viewer\":" + (v && v->connected.load() ? "true" : "false") + "}";
++				+ ",\"viewer\":" + (v && v->connected.load() ? "true" : "false")
++				+ ",\"ondemand\":" + (self->config.on_demand ? "true" : "false")
++				+ ",\"note\":\"" + JsonEscape(text) + "\"}";
+ 			res.set_content(body, "application/json");
+ 		});
+ 
+@@ -992,7 +1087,33 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+ 
+ 	void HandleSession(const httplib::Request &req, httplib::Response &res)
+ 	{
+-		const std::string given = Trim(req.body);
++		// first line: the PIN. Then, from pages that say so, what the browser can play:
++		//   h265 <fmtp>   once for every H.265 format it lists ("h265" alone: it lists none)
++		std::string given;
++		bool browser_h265 = false;
++		std::vector<std::string> h265_fmtp;
++		{
++			std::istringstream in(req.body);
++			std::string line;
++			bool first_line = true;
++			while(std::getline(in, line))
++			{
++				line = Trim(line);
++				if(first_line)
++				{
++					given = line;
++					first_line = false;
++					continue;
++				}
++				if(line == "h265" || line.rfind("h265 ", 0) == 0)
++				{
++					browser_h265 = true;
++					const std::string fmtp = Trim(line.substr(4));
++					if(PlainFmtp(fmtp) && h265_fmtp.size() < 6 && std::find(h265_fmtp.begin(), h265_fmtp.end(), fmtp) == h265_fmtp.end())
++						h265_fmtp.push_back(fmtp);
++				}
++			}
++		}
+ 		{
+ 			std::lock_guard<std::mutex> lock(pin_mutex);
+ 			const int64_t now = NowMs();
+@@ -1019,8 +1140,34 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+ 			wrong_pins = 0;
+ 		}
+ 
++		// the codec this browser's picture will have
++		VideoCodec codec = VideoCodec::H264;
++		bool chosen = false;
++		{
++			std::lock_guard<std::mutex> lock(callback_mutex);
++			if(callbacks_on && callbacks.choose_codec)
++			{
++				codec = callbacks.choose_codec(browser_h265);
++				chosen = true;
++			}
++		}
++		if(!chosen && stream.load())
++		{
++			std::lock_guard<std::mutex> lock(stream_mutex);
++			codec = stream_codec;
++		}
++		if(codec == VideoCodec::H265 && !browser_h265)
++		{
++			res.status = 409;
++			res.set_content("{\"error\":\"The PS5 stream is H.265 and this browser cannot play H.265 over WebRTC. "
++				"Use a current Chrome or Edge on a device that decodes H.265 in hardware, or Safari, "
++				"or have the stream switched to H.264.\"}", "application/json");
++			Log("Refused a browser that cannot play H.265 (the stream is H.265)");
++			return;
++		}
++
+ 		std::string offer, error;
+-		std::shared_ptr<Viewer> v = CreateViewer(&offer, &error);
++		std::shared_ptr<Viewer> v = CreateViewer(codec, h265_fmtp, &offer, &error);
+ 		if(!v)
+ 		{
+ 			res.status = 500;
+@@ -1050,30 +1197,101 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+ 		}
+ 		ice += "]";
+ 		res.set_content("{\"id\":\"" + v->id + "\",\"sdp\":\"" + JsonEscape(offer) + "\",\"iceServers\":" + ice
+-			+ ",\"stream\":" + (stream.load() ? "true" : "false") + "}", "application/json");
++			+ ",\"stream\":" + (stream.load() ? "true" : "false")
++			+ ",\"codec\":\"" + CodecName(codec) + "\"}", "application/json");
++		Log(std::string("A browser gave the PIN; it is offered ") + CodecName(codec)
++			+ (browser_h265 ? " (it can play H.265)" : " (it cannot play H.265)"));
++	}
++
++	/// The stream turned out to have the other codec than this browser was offered: it is told
++	/// to connect again. Not on the caller's thread: closing waits a moment.
++	void RestartViewerForCodec(const std::shared_ptr<Viewer> &v)
++	{
++		if(!v || v->gone.load())
++			return;
++		auto keep = shared_from_this();
++		std::thread([keep, v]() {
++			keep->CloseViewer(v, "the stream has the other video codec", "codec");
++		}).detach();
+ 	}
+ 
+ 	// ----- media -----
+ 	void SendVideo(const uint8_t *data, size_t size)
+ 	{
+-		const h264::Summary s = h264::Summarise(data, size);
+-		if(!s.slice)
++		VideoCodec codec;
++		bool header_missing;
++		{
++			std::lock_guard<std::mutex> lock(stream_mutex);
++			codec = stream_codec;
++			header_missing = video_header.empty();
++		}
++		// what this sample holds, read as the stream's codec
++		bool slice, key, sets;
++		if(codec == VideoCodec::H265)
++		{
++			const h265::Summary s = h265::Summarise(data, size);
++			slice = s.slice;
++			key = s.irap;
++			sets = s.vps && s.sps && s.pps;
++		}
++		else
++		{
++			const h264::Summary s = h264::Summarise(data, size);
++			slice = s.slice;
++			key = s.idr;
++			sets = s.sps && s.pps;
++		}
++		if(!slice || header_missing)
++		{
++			// Until this stream's parameter sets are in, the bytes are checked against what the
++			// stream was said to be, and believed. An H.265 VPS and an H.264 SPS cannot be
++			// mistaken for anything in the other codec.
++			const bool is_h265 = h265::Summarise(data, size).vps;
++			const bool is_h264 = !is_h265 && h264::Summarise(data, size).sps;
++			if((is_h265 && codec != VideoCodec::H265) || (is_h264 && codec != VideoCodec::H264))
++			{
++				codec = is_h265 ? VideoCodec::H265 : VideoCodec::H264;
++				{
++					std::lock_guard<std::mutex> lock(stream_mutex);
++					stream_codec = codec;
++					video_header.clear();
++				}
++				Log(std::string("The stream is ") + CodecName(codec) + ", not what it was said to be: going by the stream");
++				SendVideo(data, size); // once more, read as the right codec
++				return;
++			}
++		}
++		if(!slice)
+ 		{
+-			// chiaki hands over SPS and PPS on their own when the stream (re)starts
+-			if(s.sps && s.pps)
++			// chiaki hands over the parameter sets on their own when the stream (re)starts
++			if(sets)
+ 			{
+-				std::string profile = h264::ProfileLevelId(data, size);
++				std::string text;
+ 				{
+ 					std::lock_guard<std::mutex> lock(stream_mutex);
+ 					video_header.assign(data, data + size);
+-					profile_level_id = profile;
++					if(codec == VideoCodec::H265)
++					{
++						h265_ptl = h265::ReadProfileTierLevel(data, size);
++						text = "H.265 " + h265::Describe(h265_ptl);
++					}
++					else
++					{
++						profile_level_id = h264::ProfileLevelId(data, size);
++						text = "H.264 profile-level-id " + profile_level_id;
++					}
+ 				}
+-				Log("Video header received, profile-level-id " + profile);
++				Log("Video header received, " + text);
+ 				// a new header can mean a new resolution: the browser starts again from a keyframe
+ 				if(auto v = CurrentViewer())
+ 				{
+-					v->need_keyframe = true;
+-					RequestKeyframe("the video header changed");
++					if(v->codec != codec)
++						RestartViewerForCodec(v);
++					else
++					{
++						v->need_keyframe = true;
++						RequestKeyframe("the video header changed");
++					}
+ 				}
+ 			}
+ 			return;
+@@ -1081,14 +1299,21 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+ 		auto v = CurrentViewer();
+ 		if(!v || !v->video_open.load() || !v->answered.load())
+ 			return;
+-		if(v->need_keyframe.load() && !s.idr)
++		if(v->codec != codec)
++		{
++			// offered the other codec: nothing it could show. It is told to connect again
++			// when the header arrives (above) or the stream is attached.
++			frames_skipped++;
++			return;
++		}
++		if(v->need_keyframe.load() && !key)
+ 		{
+ 			frames_skipped++;
+ 			RequestKeyframe("waiting for a full picture");
+ 			return;
+ 		}
+ 		rtc::binary frame;
+-		if(s.idr && !s.sps)
++		if(key && !sets)
+ 		{
+ 			std::lock_guard<std::mutex> lock(stream_mutex);
+ 			frame.reserve(video_header.size() + size);
+@@ -1099,7 +1324,7 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+ 		frame.resize(header_bytes + size);
+ 		std::memcpy(frame.data() + header_bytes, data, size);
+ 		rtc::FrameInfo info(VideoTimestamp());
+-		info.isKeyFrame = s.idr;
++		info.isKeyFrame = key;
+ 		try
+ 		{
+ 			std::lock_guard<std::mutex> lock(v->media_mutex);
+@@ -1110,7 +1335,7 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+ 			Log(std::string("Sending video failed: ") + e.what());
+ 			return;
+ 		}
+-		if(s.idr)
++		if(key)
+ 		{
+ 			v->need_keyframe = false;
+ 			keyframes++;
+@@ -1258,26 +1483,34 @@ std::vector<std::string> Bridge::LocalUrls() const
+ 	return urls;
+ }
+ 
+-void Bridge::SetStreamAttached(bool attached)
++void Bridge::SetStreamAttached(bool attached, VideoCodec codec)
+ {
+ 	const bool was = d->stream.exchange(attached);
+ 	if(attached && !was)
+ 	{
+ 		{
+ 			std::lock_guard<std::mutex> lock(d->stream_mutex);
++			d->stream_codec = codec;
+ 			d->video_header.clear();
+ 			d->profile_level_id.clear();
++			d->h265_ptl = h265::ProfileTierLevel();
+ 		}
+ 		d->last_keyframe_request_ms = 0;
++		d->Log(std::string("A stream is attached (") + CodecName(codec) + ")");
+ 		if(auto v = d->CurrentViewer())
+ 		{
++			if(v->codec != codec)
++			{
++				// it was offered the other codec before the stream was there
++				d->RestartViewerForCodec(v);
++				return;
++			}
+ 			v->need_keyframe = true; // the decoder needs the new stream's first picture
+ 			// Keys pressed while there was no stream reached no console. Forget them here;
+ 			// on "s 1" the page sends again what is still held, now for this stream.
+ 			d->ReleaseHeld(v, "a new stream started");
+ 			Impl::Tell(v, "s 1");
+ 		}
+-		d->Log("A stream is attached");
+ 	}
+ 	else if(!attached && was)
+ 	{
+@@ -1314,6 +1547,22 @@ void Bridge::PushAudioPacket(const uint8_t *data, size_t size)
+ 	d->SendAudio(data, size);
+ }
+ 
++void Bridge::Notify(const std::string &text)
++{
++	// one line: it travels as one message and sits in a JSON string
++	std::string line;
++	for(unsigned char c : text.substr(0, 300))
++		line.push_back(c < 0x20 ? ' ' : static_cast<char>(c));
++	{
++		std::lock_guard<std::mutex> lock(d->stream_mutex);
++		if(d->note == line)
++			return;
++		d->note = line;
++	}
++	if(auto v = d->CurrentViewer())
++		Impl::Tell(v, "n " + line);
++}
++
+ void Bridge::DisconnectViewer()
+ {
+ 	if(auto v = d->CurrentViewer())
+@@ -1325,6 +1574,11 @@ Stats Bridge::GetStats() const
+ 	Stats s;
+ 	s.running = d->running.load();
+ 	s.stream = d->stream.load();
++	if(s.stream)
++	{
++		std::lock_guard<std::mutex> lock(d->stream_mutex);
++		s.stream_codec = CodecName(d->stream_codec);
++	}
+ 	auto v = d->CurrentViewer();
+ 	if(v && v->connected.load())
+ 	{
+diff --git a/bridge/src/h265.cpp b/bridge/src/h265.cpp
+new file mode 100644
+index 0000000..9bb20bf
+--- /dev/null
++++ b/bridge/src/h265.cpp
+@@ -0,0 +1,93 @@
++// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
++
++#include "h265.h"
++
++#include "h264.h"
++
++#include <cstdio>
++#include <vector>
++
++namespace chiaki_bridge
++{
++namespace h265
++{
++
++static uint8_t TypeOf(const uint8_t *data, const h264::Nal &nal)
++{
++	return static_cast<uint8_t>((data[nal.offset] >> 1) & 0x3f);
++}
++
++Summary Summarise(const uint8_t *data, size_t size)
++{
++	Summary s;
++	for(const h264::Nal &nal : h264::Split(data, size))
++	{
++		if(nal.size < 2)
++			continue;
++		const uint8_t type = TypeOf(data, nal);
++		if(type == NAL_VPS)
++			s.vps = true;
++		else if(type == NAL_SPS)
++			s.sps = true;
++		else if(type == NAL_PPS)
++			s.pps = true;
++		else if(type <= NAL_SLICE_LAST)
++		{
++			s.slice = true;
++			if(type >= NAL_BLA_W_LP && type <= NAL_IRAP_LAST)
++				s.irap = true;
++		}
++	}
++	return s;
++}
++
++ProfileTierLevel ReadProfileTierLevel(const uint8_t *data, size_t size)
++{
++	ProfileTierLevel ptl;
++	for(const h264::Nal &nal : h264::Split(data, size))
++	{
++		if(nal.size < 2 || TypeOf(data, nal) != NAL_SPS)
++			continue;
++		// The first bytes of the SPS without the 03 that is put after every 00 00 inside a NAL
++		// unit: 2 header, 1 (ids), 1 profile space + tier + profile, 4 compatibility flags,
++		// 6 constraint flags, 1 level.
++		std::vector<uint8_t> raw;
++		raw.reserve(16);
++		int zeros = 0;
++		for(size_t i = 0; i < nal.size && raw.size() < 15; i++)
++		{
++			const uint8_t b = data[nal.offset + i];
++			if(zeros >= 2 && b == 3)
++			{
++				zeros = 0;
++				continue;
++			}
++			zeros = b == 0 ? zeros + 1 : 0;
++			raw.push_back(b);
++		}
++		if(raw.size() < 15)
++			return ptl;
++		ptl.tier = (raw[3] >> 5) & 1;
++		ptl.profile = raw[3] & 0x1f;
++		ptl.level = raw[14];
++		ptl.ok = ptl.profile > 0 && ptl.level > 0;
++		return ptl;
++	}
++	return ptl;
++}
++
++std::string Describe(const ProfileTierLevel &ptl)
++{
++	if(!ptl.ok)
++		return std::string();
++	std::string s = ptl.profile == 1 ? "main" : ptl.profile == 2 ? "main 10" : "profile " + std::to_string(ptl.profile);
++	char level[16];
++	if(ptl.level % 30 == 0)
++		std::snprintf(level, sizeof(level), " L%d", ptl.level / 30);
++	else
++		std::snprintf(level, sizeof(level), " L%d.%d", ptl.level / 30, (ptl.level % 30) / 3);
++	return s + level;
++}
++
++} // namespace h265
++} // namespace chiaki_bridge
+diff --git a/bridge/src/h265.h b/bridge/src/h265.h
+new file mode 100644
+index 0000000..795aae7
+--- /dev/null
++++ b/bridge/src/h265.h
+@@ -0,0 +1,60 @@
++// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
++
++// Just enough H.265 (HEVC) Annex B parsing to pass a stream on to WebRTC. The start codes are
++// the same as in H.264 (h264::Split finds the NAL units); the NAL header is two bytes and the
++// type sits in bits 1 to 6 of the first one.
++
++#ifndef CHIAKI_BRIDGE_H265_H
++#define CHIAKI_BRIDGE_H265_H
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++
++namespace chiaki_bridge
++{
++namespace h265
++{
++
++enum NalType : uint8_t
++{
++	NAL_BLA_W_LP = 16,      // 16 to 23: a picture decoding can start from (IRAP)
++	NAL_IDR_W_RADL = 19,
++	NAL_IDR_N_LP = 20,
++	NAL_CRA = 21,
++	NAL_IRAP_LAST = 23,
++	NAL_SLICE_LAST = 31,    // 0 to 31: coded picture data
++	NAL_VPS = 32,
++	NAL_SPS = 33,
++	NAL_PPS = 34,
++	NAL_AUD = 35
++};
++
++struct Summary
++{
++	bool vps = false;
++	bool sps = false;
++	bool pps = false;
++	bool irap = false;  // a keyframe
++	bool slice = false; // any coded picture data
++};
++Summary Summarise(const uint8_t *data, size_t size);
++
++/// general_profile_idc (1 Main, 2 Main 10), general_tier_flag and general_level_idc (level
++/// times 30: 123 is 4.1, 153 is 5.1) from the first SPS in the buffer.
++struct ProfileTierLevel
++{
++	bool ok = false;
++	int profile = 0;
++	int tier = 0;
++	int level = 0;
++};
++ProfileTierLevel ReadProfileTierLevel(const uint8_t *data, size_t size);
++
++/// "main L4.1", "main 10 L5.1", "profile 4 L6"; empty when !ok.
++std::string Describe(const ProfileTierLevel &ptl);
++
++} // namespace h265
++} // namespace chiaki_bridge
++
++#endif
+diff --git a/bridge/test/CMakeLists.txt b/bridge/test/CMakeLists.txt
+index 4b9f4d7..e39cbbb 100644
+--- a/bridge/test/CMakeLists.txt
++++ b/bridge/test/CMakeLists.txt
+@@ -5,7 +5,8 @@
+ set(KBMCORE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../gui)
+ 
+ add_executable(bridge_selftest bridge_selftest.cpp)
+-target_link_libraries(bridge_selftest PRIVATE chiaki-bridge Threads::Threads)
++# chiaki-bridge-ldc: the self-test is its own WebRTC end for the round trip
++target_link_libraries(bridge_selftest PRIVATE chiaki-bridge chiaki-bridge-ldc Threads::Threads)
+ target_include_directories(bridge_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src ${BRIDGE_HTTPLIB_DIR})
+ if(WIN32)
+ 	target_link_libraries(bridge_selftest PRIVATE ws2_32)
+diff --git a/bridge/test/bridge_selftest.cpp b/bridge/test/bridge_selftest.cpp
+index 472a134..a43304f 100644
+--- a/bridge/test/bridge_selftest.cpp
++++ b/bridge/test/bridge_selftest.cpp
+@@ -1,18 +1,24 @@
+ // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
+ 
+-// Checks of the browser bridge that need no browser: H.264 parsing, the input messages, key
+-// names, and the web API (PIN, lockout, the offer it makes, refusing bad answers).
++// Checks of the browser bridge that need no browser: H.264 and H.265 parsing, the input
++// messages, key names, the web API (PIN, lockout, the offer it makes, refusing bad answers),
++// and both codecs sent through a real WebRTC connection on this computer and compared, packet
++// by packet and picture by picture, with what went in.
+ 
+ #include "chiaki-bridge/bridge.h"
+ #include "h264.h"
++#include "h265.h"
+ #include "input.h"
+ 
+ #include "httplib.h"
+ 
++#include <rtc/rtc.hpp>
++
+ #include <atomic>
+ #include <chrono>
+ #include <cstdio>
+ #include <cstring>
++#include <mutex>
+ #include <random>
+ #include <set>
+ #include <string>
+@@ -247,7 +253,7 @@ static void TestApi()
+ 	CHECK(page && page->status == 200 && Contains(page->body, "RTCPeerConnection") && Contains(page->get_header_value("Content-Type"), "text/html"));
+ 	CHECK(page && page->get_header_value("Cache-Control") == "no-store");
+ 	auto status = client.Get("/api/status");
+-	CHECK(status && status->status == 200 && status->body == "{\"stream\":false,\"viewer\":false}");
++	CHECK(status && status->status == 200 && status->body == "{\"stream\":false,\"viewer\":false,\"ondemand\":false,\"note\":\"\"}");
+ 	auto missing = client.Get("/nothing");
+ 	CHECK(missing && missing->status == 404);
+ 
+@@ -312,7 +318,54 @@ static void TestApi()
+ 	Stats s = bridge.GetStats();
+ 	CHECK(s.running && s.stream && !s.viewer && s.video_frames == 0 && s.audio_packets == 0);
+ 	auto status2 = client.Get("/api/status");
+-	CHECK(status2 && status2->body == "{\"stream\":true,\"viewer\":false}");
++	CHECK(status2 && status2->body == "{\"stream\":true,\"viewer\":false,\"ondemand\":false,\"note\":\"\"}");
++	CHECK(s.stream_codec == "H264");
++
++	// a line for the page: in the status, cut to one line, and taken away again
++	bridge.Notify("Waking the PS5\n\"now\"");
++	auto status3 = client.Get("/api/status");
++	CHECK(status3 && Contains(status3->body, "\"note\":\"Waking the PS5 \\\"now\\\"\"}"));
++	bridge.Notify("");
++	auto status4 = client.Get("/api/status");
++	CHECK(status4 && Contains(status4->body, "\"note\":\"\"}"));
++
++	// The stream is H.264: a browser that also plays H.265 is still offered H.264
++	{
++		auto r = client.Post("/api/session", "246810\nh265 level-id=180;profile-id=1;tier-flag=0;tx-mode=SRST\n", "text/plain");
++		CHECK(r && r->status == 200 && Contains(r->body, "H264/90000") && !Contains(r->body, "H265/90000") && Contains(r->body, "\"codec\":\"H264\""));
++	}
++	// The stream is H.265: a browser that says nothing about H.265 is told why it cannot play,
++	// one that does is offered H.265 in its own words, and bad words are left out
++	bridge.SetStreamAttached(false);
++	bridge.SetStreamAttached(true, VideoCodec::H265);
++	CHECK(bridge.GetStats().stream_codec == "H265");
++	{
++		auto r = client.Post("/api/session", "246810", "text/plain");
++		CHECK(r && r->status == 409 && Contains(r->body, "H.265"));
++		r = client.Post("/api/session", "246810\nh265 level-id=180;profile-id=2;tier-flag=0;tx-mode=SRST\nh265 level-id=180;profile-id=1;tier-flag=0;tx-mode=SRST\nh265 a=b\\r\\nm=evil\nvp9", "text/plain");
++		CHECK(r && r->status == 200 && Contains(r->body, "H265/90000") && !Contains(r->body, "H264/90000") && Contains(r->body, "\"codec\":\"H265\""));
++		CHECK(r && !Contains(r->body, "evil"));
++		if(r && r->status == 200)
++		{
++			// Main (profile-id=1) is offered first, as payload type 96
++			const size_t main_at = r->body.find("a=fmtp:96 level-id=180;profile-id=1;tier-flag=0;tx-mode=SRST");
++			const size_t main10_at = r->body.find("a=fmtp:97 level-id=180;profile-id=2;tier-flag=0;tx-mode=SRST");
++			CHECK(main_at != std::string::npos && main10_at != std::string::npos);
++		}
++		// "h265" alone: Main and Main 10 at a level every decoder takes
++		r = client.Post("/api/session", "246810\nh265", "text/plain");
++		CHECK(r && r->status == 200 && Contains(r->body, "a=fmtp:96 level-id=153;profile-id=1;tier-flag=0;tx-mode=SRST"));
++		// a wrong answer names the codec that was offered
++		const size_t a = r ? r->body.find("\"id\":\"") : std::string::npos;
++		if(a != std::string::npos)
++		{
++			const std::string hid = r->body.substr(a + 6, 32);
++			auto bad = client.Post("/api/answer?id=" + hid, "this is not sdp", "text/plain");
++			CHECK(bad && bad->status == 400 && Contains(bad->body, "H.265"));
++		}
++	}
++	bridge.SetStreamAttached(false);
++	bridge.SetStreamAttached(true);
+ 
+ 	// many sessions in a row: each replaces the one before
+ 	for(int i = 0; i < 5; i++)
+@@ -334,14 +387,417 @@ static void TestApi()
+ 	bridge.Stop();
+ }
+ 
++// --------------------------------------------------------------------------------------
++// H.265 parsing
++// --------------------------------------------------------------------------------------
++
++static void TestH265()
++{
++	// VPS, SPS (Main, level 4.1 = 123, with the 03 bytes a real one has after 00 00) and PPS
++	auto header = Bytes({
++		0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff,
++		0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x7b, 0xa0,
++		0, 0, 0, 1, 0x44, 0x01, 0xc1, 0x72 });
++	h265::Summary s = h265::Summarise(header.data(), header.size());
++	CHECK(s.vps && s.sps && s.pps && !s.slice && !s.irap);
++	h265::ProfileTierLevel ptl = h265::ReadProfileTierLevel(header.data(), header.size());
++	CHECK(ptl.ok && ptl.profile == 1 && ptl.tier == 0 && ptl.level == 123);
++	CHECK(h265::Describe(ptl) == "main L4.1");
++	h265::ProfileTierLevel p2;
++	p2.ok = true; p2.profile = 2; p2.level = 150;
++	CHECK(h265::Describe(p2) == "main 10 L5");
++	CHECK(h265::Describe(h265::ProfileTierLevel()).empty());
++
++	auto idr = Bytes({ 0, 0, 1, 0x26, 0x01, 0xaf, 0x08 });      // IDR_W_RADL (19)
++	s = h265::Summarise(idr.data(), idr.size());
++	CHECK(s.irap && s.slice && !s.vps);
++	auto cra = Bytes({ 0, 0, 1, 0x2a, 0x01, 0xaf });            // CRA (21)
++	s = h265::Summarise(cra.data(), cra.size());
++	CHECK(s.irap && s.slice);
++	auto p = Bytes({ 0, 0, 0, 1, 0x02, 0x01, 0xd0, 0x10 });     // TRAIL_R (1)
++	s = h265::Summarise(p.data(), p.size());
++	CHECK(s.slice && !s.irap);
++	auto sei = Bytes({ 0, 0, 1, 0x4e, 0x01, 0x05, 0x04 });      // prefix SEI (39)
++	s = h265::Summarise(sei.data(), sei.size());
++	CHECK(!s.slice && !s.irap && !s.vps && !s.sps && !s.pps);
++	CHECK(!h265::ReadProfileTierLevel(idr.data(), idr.size()).ok);
++	auto cut = Bytes({ 0, 0, 1, 0x42, 0x01, 0x01, 0x01 });      // an SPS that stops early
++	CHECK(!h265::ReadProfileTierLevel(cut.data(), cut.size()).ok);
++	CHECK(!h265::Summarise(nullptr, 0).slice);
++
++	// neither codec's parameter sets look like the other's
++	auto h264_header = Bytes({ 0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2a, 0xac, 0, 0, 0, 1, 0x68, 0xeb });
++	CHECK(!h265::Summarise(h264_header.data(), h264_header.size()).vps);
++	CHECK(!h264::Summarise(header.data(), header.size()).sps);
++}
++
++// --------------------------------------------------------------------------------------
++// Both codecs through a real WebRTC connection on this computer
++// --------------------------------------------------------------------------------------
++
++static std::string JsonString(const std::string &body, const std::string &key)
++{
++	const std::string start = "\"" + key + "\":\"";
++	size_t at = body.find(start);
++	if(at == std::string::npos)
++		return std::string();
++	std::string out;
++	for(size_t i = at + start.size(); i < body.size(); i++)
++	{
++		const char c = body[i];
++		if(c == '"')
++			break;
++		if(c == '\\' && i + 1 < body.size())
++		{
++			const char n = body[++i];
++			out.push_back(n == 'n' ? '\n' : n == 'r' ? '\r' : n == 't' ? '\t' : n);
++		}
++		else
++			out.push_back(c);
++	}
++	return out;
++}
++
++/// The NAL units of an Annex B buffer, each as its own bytes.
++static std::vector<std::vector<uint8_t>> Nals(const uint8_t *data, size_t size)
++{
++	std::vector<std::vector<uint8_t>> out;
++	for(const h264::Nal &nal : h264::Split(data, size))
++		out.emplace_back(data + nal.offset, data + nal.offset + nal.size);
++	return out;
++}
++
++/// Records every RTP packet as it arrives, before it is put together into pictures.
++class RtpTap final : public rtc::MediaHandler
++{
++	public:
++		void incoming(rtc::message_vector &messages, [[maybe_unused]] const rtc::message_callback &send) override
++		{
++			std::lock_guard<std::mutex> lock(mutex);
++			for(const auto &m : messages)
++			{
++				if(m->type == rtc::Message::Control || m->size() < 12)
++					continue;
++				const auto *b = reinterpret_cast<const uint8_t *>(m->data());
++				if(b[1] >= 200 && b[1] <= 206)
++					continue; // RTCP
++				size_t header = 12 + 4 * static_cast<size_t>(b[0] & 0x0f);
++				if((b[0] & 0x10) && m->size() >= header + 4)
++					header += 4 + 4 * ((static_cast<size_t>(b[header + 2]) << 8) | b[header + 3]);
++				if(m->size() > header)
++					payloads.emplace_back(b + header, b + m->size());
++			}
++		}
++
++		std::mutex mutex;
++		std::vector<std::vector<uint8_t>> payloads;
++};
++
++static void TestThroughWebRtc(VideoCodec codec, uint16_t port)
++{
++	const bool h265 = codec == VideoCodec::H265;
++	Bridge bridge;
++	Config config;
++	config.port = port;
++	config.bind_address = "127.0.0.1";
++	config.pin = "135790";
++	std::atomic<int> keyframe_requests { 0 }, viewers { 0 };
++	Callbacks callbacks;
++	callbacks.keyframe_needed = [&]() { keyframe_requests++; };
++	callbacks.viewer = [&](bool playing, const std::string &) { if(playing) viewers++; };
++	callbacks.choose_codec = [codec](bool browser_h265) { return codec == VideoCodec::H265 && browser_h265 ? VideoCodec::H265 : VideoCodec::H264; };
++	std::string error;
++	CHECK(bridge.Start(config, callbacks, &error));
++
++	// what goes in: the parameter sets on their own, a keyframe, then pictures that build on it
++	std::mt19937 rng(h265 ? 265 : 264);
++	auto payload = [&rng](size_t n) {
++		std::vector<uint8_t> v(n);
++		for(auto &b : v)
++			b = static_cast<uint8_t>(0x10 + rng() % 0xe0); // never 00 00 01
++		return v;
++	};
++	auto nal = [](std::vector<uint8_t> head, const std::vector<uint8_t> &body) {
++		std::vector<uint8_t> v = { 0, 0, 0, 1 };
++		v.insert(v.end(), head.begin(), head.end());
++		v.insert(v.end(), body.begin(), body.end());
++		return v;
++	};
++	std::vector<uint8_t> header;
++	std::vector<std::vector<uint8_t>> pictures;
++	if(h265)
++	{
++		header = Bytes({
++			0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff,
++			0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x7b, 0xa0,
++			0, 0, 0, 1, 0x44, 0x01, 0xc1, 0x72 });
++		pictures.push_back(nal({ 0x26, 0x01 }, payload(7000)));    // IDR: many packets
++		pictures.push_back(nal({ 0x02, 0x01 }, payload(2600)));    // three packets
++		pictures.push_back(nal({ 0x02, 0x01 }, payload(300)));     // one packet
++		pictures.push_back(nal({ 0x02, 0x01 }, payload(1500)));
++	}
++	else
++	{
++		header = Bytes({ 0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2a, 0xac, 0x11, 0x22, 0, 0, 0, 1, 0x68, 0xeb, 0x8f, 0x2c });
++		pictures.push_back(nal({ 0x65 }, payload(7000)));
++		pictures.push_back(nal({ 0x41 }, payload(2600)));
++		pictures.push_back(nal({ 0x41 }, payload(300)));
++		pictures.push_back(nal({ 0x41 }, payload(1500)));
++	}
++
++	// the "browser": a second WebRTC end in this program
++	rtc::Configuration rc;
++	auto pc = std::make_shared<rtc::PeerConnection>(rc);
++	auto tap = std::make_shared<RtpTap>();
++	std::mutex frames_mutex;
++	std::vector<std::vector<uint8_t>> frames;
++	std::atomic<bool> gathered { false }, connected { false }, got_video { false };
++	std::shared_ptr<rtc::Track> video_track, audio_track;
++	std::shared_ptr<rtc::DataChannel> control;
++	pc->onGatheringStateChange([&](rtc::PeerConnection::GatheringState state) {
++		if(state == rtc::PeerConnection::GatheringState::Complete)
++			gathered = true;
++	});
++	pc->onStateChange([&](rtc::PeerConnection::State state) {
++		if(state == rtc::PeerConnection::State::Connected)
++			connected = true;
++	});
++	pc->onDataChannel([&](std::shared_ptr<rtc::DataChannel> channel) {
++		if(channel->label() == "ctl")
++			control = channel;
++	});
++	pc->onTrack([&](std::shared_ptr<rtc::Track> track) {
++		if(track->description().type() != "video")
++		{
++			audio_track = track;
++			return;
++		}
++		video_track = track;
++		std::shared_ptr<rtc::MediaHandler> depacketizer;
++		if(h265)
++			depacketizer = std::make_shared<rtc::H265RtpDepacketizer>(rtc::NalUnit::Separator::LongStartSequence);
++		else
++			depacketizer = std::make_shared<rtc::H264RtpDepacketizer>(rtc::NalUnit::Separator::LongStartSequence);
++		// what arrives goes through the chain from its end: the tap sees the packets first
++		depacketizer->addToChain(tap);
++		track->setMediaHandler(depacketizer);
++		track->onFrame([&](rtc::binary data, rtc::FrameInfo) {
++			std::lock_guard<std::mutex> lock(frames_mutex);
++			const auto *b = reinterpret_cast<const uint8_t *>(data.data());
++			frames.emplace_back(b, b + data.size());
++		});
++		got_video = true;
++	});
++
++	httplib::Client client("127.0.0.1", port);
++	client.set_read_timeout(10, 0);
++	auto session = client.Post("/api/session", h265 ? "135790\nh265 level-id=156;profile-id=1;tier-flag=0;tx-mode=SRST" : "135790", "text/plain");
++	CHECK(session && session->status == 200);
++	if(!session || session->status != 200)
++	{
++		bridge.Stop();
++		return;
++	}
++	const std::string id = JsonString(session->body, "id");
++	const std::string offer = JsonString(session->body, "sdp");
++	CHECK(Contains(offer, h265 ? "H265/90000" : "H264/90000"));
++	pc->setRemoteDescription(rtc::Description(offer, rtc::Description::Type::Offer));
++	for(int i = 0; i < 300 && !gathered.load(); i++)
++		std::this_thread::sleep_for(std::chrono::milliseconds(10));
++	CHECK(got_video.load());
++	auto local = pc->localDescription();
++	CHECK(local.has_value());
++	if(local)
++	{
++		auto answered = client.Post("/api/answer?id=" + id, std::string(*local), "text/plain");
++		CHECK(answered && answered->status == 200 && Contains(answered->body, h265 ? "H265 main" : "H264 "));
++	}
++	for(int i = 0; i < 500 && !(connected.load() && bridge.GetStats().viewer); i++)
++		std::this_thread::sleep_for(std::chrono::milliseconds(10));
++	CHECK(connected.load());
++	CHECK(viewers.load() == 1);
++	// the tracks open a moment after the connection
++	std::this_thread::sleep_for(std::chrono::milliseconds(300));
++
++	// the stream starts now, as it does on the server: after the browser has connected
++	bridge.SetStreamAttached(true, codec);
++	bridge.PushVideoSample(header.data(), header.size());
++	// a picture that is no keyframe is held back and a keyframe asked for instead
++	const int before = keyframe_requests.load();
++	bridge.PushVideoSample(pictures[1].data(), pictures[1].size());
++	CHECK(bridge.GetStats().video_frames == 0 && bridge.GetStats().frames_skipped == 1);
++	CHECK(keyframe_requests.load() >= before);
++	for(const auto &picture : pictures)
++	{
++		bridge.PushVideoSample(picture.data(), picture.size());
++		std::this_thread::sleep_for(std::chrono::milliseconds(16));
++	}
++	for(int i = 0; i < 300; i++)
++	{
++		{
++			std::lock_guard<std::mutex> lock(frames_mutex);
++			if(frames.size() >= pictures.size())
++				break;
++		}
++		std::this_thread::sleep_for(std::chrono::milliseconds(10));
++	}
++	Stats stats = bridge.GetStats();
++	CHECK(stats.video_frames == pictures.size() && stats.keyframes == 1);
++	CHECK(stats.stream_codec == (h265 ? "H265" : "H264"));
++	CHECK(Contains(stats.video_codec, h265 ? "H265 main" : "H264 "));
++
++	// what came out: every picture, NAL unit for NAL unit, the keyframe with the parameter
++	// sets in front of it
++	{
++		std::lock_guard<std::mutex> lock(frames_mutex);
++		CHECK(frames.size() == pictures.size());
++		const auto header_nals = Nals(header.data(), header.size());
++		for(size_t i = 0; i < frames.size() && i < pictures.size(); i++)
++		{
++			auto expected = Nals(pictures[i].data(), pictures[i].size());
++			if(i == 0)
++				expected.insert(expected.begin(), header_nals.begin(), header_nals.end());
++			const auto got = Nals(frames[i].data(), frames[i].size());
++			CHECK(got == expected);
++		}
++	}
++	// and how it travelled: small NAL units whole, large ones in pieces marked first and last
++	{
++		std::lock_guard<std::mutex> lock(tap->mutex);
++		CHECK(tap->payloads.size() >= 12);
++		size_t starts = 0, ends = 0, whole = 0;
++		for(const auto &p : tap->payloads)
++		{
++			if(h265)
++			{
++				const int type = (p[0] >> 1) & 0x3f;
++				if(type == 49 && p.size() > 3)
++				{
++					// FU: the payload header says 49, the next byte carries S, E and the real type
++					CHECK((p[0] & 0x81) == 0 && (p[1] & 7) == 1);
++					const int real = p[2] & 0x3f;
++					CHECK(real == 19 || real == 1);
++					if(p[2] & 0x80) starts++;
++					if(p[2] & 0x40) ends++;
++				}
++				else
++				{
++					CHECK(type == 32 || type == 33 || type == 34 || type == 1 || type == 19);
++					whole++;
++				}
++			}
++			else
++			{
++				const int type = p[0] & 0x1f;
++				if(type == 28 && p.size() > 2)
++				{
++					const int real = p[1] & 0x1f;
++					CHECK(real == 5 || real == 1);
++					if(p[1] & 0x80) starts++;
++					if(p[1] & 0x40) ends++;
++				}
++				else
++				{
++					CHECK(type == 7 || type == 8 || type == 1 || type == 5);
++					whole++;
++				}
++			}
++		}
++		// in pieces: the keyframe and the two larger pictures. Whole: the parameter sets and
++		// the small picture.
++		CHECK(starts == 3 && ends == 3);
++		CHECK(whole == (h265 ? 4u : 3u));
++		std::printf("  %s: %zu pictures in %zu packets, all the same at the other end\n", h265 ? "H.265" : "H.264", pictures.size(), tap->payloads.size());
++	}
++
++	// the stream changes to the other codec under a browser: it is told to connect again
++	std::atomic<bool> told { false };
++	std::string last_line;
++	std::mutex line_mutex;
++	if(control)
++	{
++		control->onMessage(nullptr, [&](std::string message) {
++			std::lock_guard<std::mutex> lock(line_mutex);
++			last_line = message;
++			if(message == "x codec")
++				told = true;
++		});
++	}
++	CHECK(control != nullptr);
++	bridge.Notify("Waking the PS5");
++	for(int i = 0; i < 100; i++)
++	{
++		{
++			std::lock_guard<std::mutex> lock(line_mutex);
++			if(last_line == "n Waking the PS5")
++				break;
++		}
++		std::this_thread::sleep_for(std::chrono::milliseconds(10));
++	}
++	{
++		std::lock_guard<std::mutex> lock(line_mutex);
++		CHECK(last_line == "n Waking the PS5");
++	}
++	bridge.SetStreamAttached(false);
++	bridge.SetStreamAttached(true, h265 ? VideoCodec::H264 : VideoCodec::H265);
++	for(int i = 0; i < 300 && !told.load(); i++)
++		std::this_thread::sleep_for(std::chrono::milliseconds(10));
++	CHECK(told.load());
++	for(int i = 0; i < 300 && bridge.GetStats().viewer; i++)
++		std::this_thread::sleep_for(std::chrono::milliseconds(10));
++	CHECK(!bridge.GetStats().viewer);
++
++	if(control)
++		control->onMessage(nullptr, nullptr);
++	if(video_track)
++		video_track->onFrame(nullptr);
++	pc->close();
++	bridge.Stop();
++}
++
++/// The stream is said to be one codec and is the other: the samples are believed.
++static void TestCodecFromTheStream()
++{
++	Bridge bridge;
++	Config config;
++	config.port = 18094;
++	config.bind_address = "127.0.0.1";
++	std::string error;
++	CHECK(bridge.Start(config, Callbacks(), &error));
++	auto h265_header = Bytes({
++		0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff,
++		0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x7b, 0xa0,
++		0, 0, 0, 1, 0x44, 0x01, 0xc1, 0x72 });
++	auto h264_header = Bytes({ 0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2a, 0xac, 0, 0, 0, 1, 0x68, 0xeb });
++	bridge.SetStreamAttached(true, VideoCodec::H264);
++	CHECK(bridge.GetStats().stream_codec == "H264");
++	bridge.PushVideoSample(h265_header.data(), h265_header.size());
++	CHECK(bridge.GetStats().stream_codec == "H265");
++	bridge.SetStreamAttached(false);
++	bridge.SetStreamAttached(true, VideoCodec::H265);
++	bridge.PushVideoSample(h264_header.data(), h264_header.size());
++	CHECK(bridge.GetStats().stream_codec == "H264");
++	// and when it is what it was said to be, it stays
++	bridge.PushVideoSample(h264_header.data(), h264_header.size());
++	CHECK(bridge.GetStats().stream_codec == "H264");
++	bridge.Stop();
++}
++
+ int main()
+ {
+ 	std::printf("H.264 parsing\n");
+ 	TestH264();
++	std::printf("H.265 parsing\n");
++	TestH265();
+ 	std::printf("Input messages and key names\n");
+ 	TestInput();
+ 	std::printf("Web API\n");
+ 	TestApi();
++	std::printf("The codec is read from the stream\n");
++	TestCodecFromTheStream();
++	std::printf("Through WebRTC on this computer\n");
++	TestThroughWebRtc(VideoCodec::H264, 18092);
++	TestThroughWebRtc(VideoCodec::H265, 18093);
+ 	std::printf("%d checks, %d failed\n", g_checks, g_failed);
+ 	return g_failed ? 1 : 0;
+ }
+diff --git a/bridge/test/server_test.js b/bridge/test/server_test.js
+new file mode 100644
+index 0000000..ac9f8ab
+--- /dev/null
++++ b/bridge/test/server_test.js
+@@ -0,0 +1,119 @@
++// ps5-bridge (the server) in a real Chrome, with no PS5 behind it: the page says that the PS5
++// is connected on demand, a browser that gives the PIN makes the server wake and try the
++// console, the page is told what the server is doing, and the server lets go when the browser
++// has left and ends cleanly when it is stopped.
++//
++//   node server_test.js <ps5-bridge> <chrome>
++'use strict';
++const { spawn } = require('child_process');
++const fs = require('fs');
++const os = require('os');
++const path = require('path');
++const puppeteer = require('puppeteer-core');
++
++const [serverPath, chromePath] = process.argv.slice(2);
++const PORT = 18097, PIN = '975310';
++let failures = 0, passes = 0;
++function check(ok, what, detail) {
++	if (ok) { passes++; console.log('PASS ' + what + (detail ? ' (' + detail + ')' : '')); }
++	else { failures++; console.log('FAIL ' + what + (detail ? ' (' + detail + ')' : '')); }
++}
++const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
++
++(async () => {
++	const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ps5bridge-'));
++	fs.mkdirSync(path.join(home, '.config', 'Chiaki'), { recursive: true });
++	fs.mkdirSync(path.join(home, '.config', 'ps5-bridge'), { recursive: true });
++	// a paired console, as chiaki-ng stores it. Nothing answers at its address.
++	fs.writeFileSync(path.join(home, '.config', 'Chiaki', 'Chiaki.conf'),
++		'[registered_hosts]\n1\\target=1000100\n1\\ap_ssid=\n1\\ap_bssid=\n1\\ap_key=\n1\\ap_name=\n1\\server_nickname=TestPS5\n'
++		+ '1\\server_mac=@ByteArray(\\x1\\x2\\x3\\x4\\x5\\x6)\n1\\rp_regist_key=@ByteArray(1a2b3c4d\\0\\0\\0\\0\\0\\0\\0\\0)\n'
++		+ '1\\rp_key_type=2\n1\\rp_key=@ByteArray(abcdefghijklmnop)\n1\\console_pin=\nsize=1\n');
++	fs.writeFileSync(path.join(home, '.config', 'ps5-bridge', 'server.ini'),
++		`[web]\nport=${PORT}\nbind=127.0.0.1\npin=${PIN}\npublic_url=https://example.invalid\n[ps5]\nroute=direct\nhost=127.0.0.1\nnickname=TestPS5\n`
++		+ '[stream]\ncodec=auto\nresolution=720\nfps=60\nbitrate=8000\n[idle]\nseconds=3\n');
++
++	const env = Object.assign({}, process.env, { HOME: home });
++	delete env.XDG_CONFIG_HOME; delete env.PS5_BRIDGE_CONFIG;
++	const show = require('child_process').spawnSync(serverPath, ['show'], { env, encoding: 'utf8' });
++	check(show.status === 0 && show.stdout.includes('https://example.invalid/#pin=' + PIN) && show.stdout.includes('"TestPS5" at 127.0.0.1'), 'ps5-bridge show gives the link, the PIN and the PS5');
++
++	const server = spawn(serverPath, ['run'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
++	let log = '';
++	server.stdout.on('data', (d) => { log += d; });
++	server.stderr.on('data', (d) => { log += d; });
++	let exited = null;
++	server.on('exit', (code, signal) => { exited = { code, signal }; });
++	for (let i = 0; i < 100 && !log.includes('ps5-bridge is running'); i++) await sleep(100);
++	check(log.includes('ps5-bridge is running on port ' + PORT) && log.includes('PIN: ' + PIN), 'the server starts and prints the link and the PIN');
++
++	const browser = await puppeteer.launch({ executablePath: chromePath, headless: 'new',
++		args: ['--no-sandbox', '--autoplay-policy=no-user-gesture-required', '--use-fake-ui-for-media-stream'] });
++	const page = await browser.newPage();
++	const errors = [];
++	page.on('pageerror', (e) => errors.push(String(e)));
++	await page.goto(`http://127.0.0.1:${PORT}/`);
++	await sleep(600);
++	const before = await page.$eval('#streamState', (e) => e.textContent);
++	check(/connected for you when you press Connect/.test(before), 'the page says the PS5 is connected on demand', before);
++	check(!log.includes('Connecting to the PS5'), 'nothing is tried while nobody plays');
++
++	await page.type('#pin', PIN);
++	await page.click('#go');
++	let connected = false;
++	for (let i = 0; i < 100 && !connected; i++) {
++		await sleep(100);
++		connected = await page.evaluate(() => !!(window.__bridge.pc && window.__bridge.pc.connectionState === 'connected'));
++	}
++	check(connected, 'the browser connects to the server');
++	for (let i = 0; i < 60 && !log.includes('Connecting to the PS5'); i++) await sleep(100);
++	check(log.includes('A browser is playing') && log.includes('Connecting to the PS5'), 'the server starts on the PS5 when the browser is there');
++	let hint = '';
++	for (let i = 0; i < 50; i++) {
++		await sleep(100);
++		hint = await page.$eval('#hint', (e) => e.classList.contains('show') ? e.textContent : '');
++		if (/PS5/.test(hint)) break;
++	}
++	check(/Connecting to the PS5|Waiting for the PS5/.test(hint), 'the page says what the server is doing', hint);
++	// nothing answers: it keeps trying, and says so
++	let waiting = '';
++	for (let i = 0; i < 400; i++) {
++		await sleep(100);
++		waiting = await page.$eval('#hint', (e) => e.classList.contains('show') ? e.textContent : '');
++		if (/try \d+/.test(waiting)) break;
++	}
++	check(/Waiting for the PS5 to answer \(try \d+\)/.test(waiting), 'it tries again while the browser waits', waiting);
++	check(log.includes('trying again'), 'the server logs why it is not connected yet');
++	check(exited === null, 'the server is still running');
++
++	// the browser leaves: the server stops trying
++	await page.click('#endBtn');
++	for (let i = 0; i < 50 && !log.includes('The browser has left'); i++) await sleep(100);
++	check(log.includes('The browser has left'), 'the server sees the browser leave');
++	const triesThen = (log.match(/trying again/g) || []).length;
++	await sleep(6000);
++	const triesAfter = (log.match(/trying again/g) || []).length;
++	check(triesAfter <= triesThen + 1, 'and stops trying the PS5', triesThen + ' -> ' + triesAfter);
++	const status = await page.evaluate(async () => (await (await fetch('/api/status')).json()));
++	check(status.stream === false && status.viewer === false && status.ondemand === true, 'it is idle again', JSON.stringify(status));
++	check(errors.length === 0, 'no errors in the page', errors.join(' | '));
++
++	// a second visit works the same
++	await page.click('#go');
++	connected = false;
++	for (let i = 0; i < 100 && !connected; i++) {
++		await sleep(100);
++		connected = await page.evaluate(() => !!(window.__bridge.pc && window.__bridge.pc.connectionState === 'connected'));
++	}
++	check(connected, 'the browser connects a second time');
++	await browser.close();
++	await sleep(500);
++
++	server.kill('SIGTERM');
++	for (let i = 0; i < 100 && exited === null; i++) await sleep(100);
++	check(exited !== null && exited.code === 0, 'the server ends cleanly when it is stopped', JSON.stringify(exited));
++	check(log.includes('Stopping'), 'and says so');
++	if (failures) console.log('---- server log ----\n' + log.split('\n').filter((l) => !/^\[/.test(l)).slice(-60).join('\n'));
++	console.log(`${passes} passed, ${failures} failed`);
++	process.exit(failures);
++})();
+diff --git a/bridge/web/player.html b/bridge/web/player.html
+index 976650a..2505c9b 100644
+--- a/bridge/web/player.html
++++ b/bridge/web/player.html
+@@ -49,7 +49,7 @@
+ 
+ <div id="connect" class="panel">
+ 	<h1>Play from the browser</h1>
+-	<p>Type the PIN shown in chiaki-ng's browser play window on the computer next to the PS5.</p>
++	<p>Type the PIN you were given for this PS5.</p>
+ 	<label for="pin">PIN</label>
+ 	<input id="pin" inputmode="numeric" autocomplete="off" maxlength="6" placeholder="••••••">
+ 	<button id="go" class="primary">Connect</button>
+@@ -79,13 +79,28 @@ const capsSwitches = /Mac|iPhone|iPad/.test(navigator.platform || navigator.user
+ 
+ const ENDINGS = {
+ 	replaced: 'Another browser connected with the PIN and took over.',
+-	local: 'The session was ended on the computer next to the PS5.',
+-	stopped: 'Browser play was switched off on the computer next to the PS5.',
++	local: 'The session was ended by the host.',
++	stopped: 'Browser play was switched off by the host.',
+ 	failed: 'The connection failed. Check the network, then connect again.',
+ 	refused: 'The bridge could not use this browser\'s answer. Try Chrome or Edge.',
+ 	closed: 'The session ended. Connect again to keep playing.',
+ };
+ 
++// What this browser can play besides H.264. The bridge passes the PS5's video on as it is, so
++// for an H.265 stream the browser itself has to decode H.265 (Chrome and Edge on a device with
++// H.265 hardware decoding, Safari). Each format is sent the way the browser lists it.
++function h265Lines() {
++	try {
++		const caps = RTCRtpReceiver.getCapabilities('video');
++		const lines = [];
++		for (const c of (caps && caps.codecs) || []) {
++			if (String(c.mimeType).toLowerCase() !== 'video/h265') continue;
++			lines.push('h265' + (c.sdpFmtpLine ? ' ' + c.sdpFmtpLine : ''));
++		}
++		return lines;
++	} catch (e) { return []; }
++}
++
+ const S = {
+ 	pc: null, ctl: null, mv: null, id: null,
+ 	locked: false, lockedAt: 0, held: new Set(), wheel: 0,
+@@ -121,8 +136,10 @@ async function pollStatus() {
+ 	try {
+ 		const r = await fetch('/api/status', { cache: 'no-store' });
+ 		const s = await r.json();
+-		$('streamState').textContent = s.stream
+-			? 'The PS5 stream is running.'
++		S.ondemand = !!s.ondemand;
++		$('streamState').textContent = s.note ? s.note
++			: s.stream ? 'The PS5 stream is running.'
++			: s.ondemand ? 'The PS5 is connected for you when you press Connect.'
+ 			: 'No stream yet: start the stream in chiaki-ng on that computer. You can connect now and the picture comes when it starts.';
+ 	} catch (e) {
+ 		$('streamState').textContent = 'The bridge is not answering.';
+@@ -146,17 +163,22 @@ function tuneReceiver(receiver) {
+ 	try { receiver.playoutDelayHint = 0; } catch (e) {}
+ }
+ 
++function waitingText() {
++	return S.note || (S.ondemand ? 'Connected. The PS5 is being connected: the picture comes in a moment.'
++		: 'Connected. The picture comes when the stream starts in chiaki-ng.');
++}
++
+ async function connect() {
+ 	const pin = $('pin').value.trim();
+ 	if (!/^\d{6}$/.test(pin)) { setMsg('The PIN has six digits.', true); return; }
+ 	$('go').disabled = true;
+ 	setMsg('Connecting…');
+ 	S.last = {}; S.prev = null; S.inputRtt = null; // nothing from an earlier session
+-	S.stream = false; S.streamWasOff = false;
++	S.stream = false; S.streamWasOff = false; S.note = '';
+ 	// started inside the click, so the browser allows sound later
+ 	audio.play().catch(() => {});
+ 	try {
+-		const offer = await post('/api/session', pin);
++		const offer = await post('/api/session', [pin].concat(h265Lines()).join('\n'));
+ 		try { sessionStorage.setItem('chiakiPin', pin); } catch (e) {}
+ 		S.id = offer.id;
+ 		S.stream = !!offer.stream;
+@@ -174,7 +196,15 @@ async function connect() {
+ 				ch.onmessage = (m) => {
+ 					const t = String(m.data);
+ 					if (t.startsWith('q ')) S.inputRtt = performance.now() - parseFloat(t.slice(2));
++					else if (t === 'n' || t.startsWith('n ')) {
++						// a line from the bridge about what it is doing (waking the PS5 ...)
++						S.note = t.slice(2);
++						if (S.note) hint(S.note, 0);
++						else if (!S.stream) hint(waitingText(), 0);
++						else $('hint').classList.remove('show');
++					}
+ 					else if (t === 's 1') {
++						S.note = '';
+ 						if (S.streamWasOff) hint('The stream is back.', 3000);
+ 						else if (!S.stream) hint('The stream has started. Click the picture to play.', 5000);
+ 						S.stream = true;
+@@ -186,10 +216,18 @@ async function connect() {
+ 						releaseAll('no stream');
+ 						if (S.stream) {
+ 							S.streamWasOff = true;
+-							hint('The PS5 stream has stopped. The picture comes back when it starts again in chiaki-ng.', 0);
+-						} else hint('Connected. The picture comes when the stream starts in chiaki-ng.', 0);
++							hint(S.note || (S.ondemand ? 'The PS5 stream has stopped. It is being connected again.'
++								: 'The PS5 stream has stopped. The picture comes back when it starts again in chiaki-ng.'), 0);
++						} else hint(waitingText(), 0);
+ 						S.stream = false;
+ 					}
++					else if (t === 'x codec') {
++						// the stream has the other video codec than this session was set up
++						// for: the same again, now for the right one. Twice in a row is an error.
++						const again = !S.codecRetry;
++						endSession(again ? '' : 'The video format changed twice. Connect again.');
++						if (again) { S.codecRetry = true; setTimeout(connect, 150); }
++					}
+ 					else if (t.startsWith('x ')) endSession(ENDINGS[t.slice(2)] || 'The session ended.');
+ 				};
+ 				ch.onclose = () => {
+@@ -203,8 +241,9 @@ async function connect() {
+ 			const st = pc.connectionState;
+ 			if (st === 'connected') {
+ 				setCon('Connected', 'good');
++				S.codecRetry = false;
+ 				if (S.stream) hint('Click the picture to play. Esc gives the mouse back.', 6000);
+-				else hint('Connected. The picture comes when the stream starts in chiaki-ng.', 0);
++				else hint(waitingText(), 0);
+ 				keepAwake();
+ 			}
+ 			else if (st === 'disconnected') { setCon('Connection interrupted', 'warn'); releaseAll('connection interrupted'); }
+diff --git a/gui/include/bridgehost.h b/gui/include/bridgehost.h
+index a9bbb8e..84e6a3c 100644
+--- a/gui/include/bridgehost.h
++++ b/gui/include/bridgehost.h
+@@ -2,7 +2,7 @@
+ 
+ // Browser play inside chiaki-ng: starts the browser bridge (bridge/) when chiaki-ng is started
+ // with --bridge, shows its address and PIN in a small window, and connects it to the stream
+-// session that is running.
++// session that is running. The server (bridgeserver.h) starts it without a window.
+ //
+ // The stream session hands its video samples and Opus packets to the bridge as they arrive
+ // (BridgeHost::PushVideo, PushAudio...). The bridge hands back keyframe requests, which go
+@@ -14,6 +14,7 @@
+ #define CHIAKI_BRIDGEHOST_H
+ 
+ #include <chiaki-bridge/bridge.h>
++#include <chiaki/common.h>
+ 
+ #include <QObject>
+ #include <QPointer>
+@@ -21,6 +22,7 @@
+ #include <QStringList>
+ 
+ #include <atomic>
++#include <functional>
+ #include <mutex>
+ 
+ class QCommandLineParser;
+@@ -40,6 +42,24 @@ class BridgeHost : public QObject
+ 		/// Starts the bridge when the options (or CHIAKI_BRIDGE=1) ask for it. Returns false and
+ 		/// shows a message when it was asked for and could not start.
+ 		static bool StartFromOptions(const QCommandLineParser &parser);
++		/// Starts the bridge with this configuration; with_window: the small window with the
++		/// address and the PIN. nullptr and *error when it could not start (or runs already).
++		static BridgeHost *Start(const chiaki_bridge::Config &config, bool with_window, QString *error);
++
++		/// Which codec the console is asked for while browser play is on.
++		enum class CodecPolicy
++		{
++			H264,    // always H.264: every browser plays it
++			Settings // what chiaki-ng's settings say (H.265 HDR becomes plain H.265)
++		};
++		void SetCodecPolicy(CodecPolicy p) { policy.store(p); }
++		/// The codec to ask the console for: wanted is what the settings (or the server) say.
++		ChiakiCodec CodecForStream(ChiakiCodec wanted) const;
++		/// The server decides which codec a browser is offered (see chiaki_bridge::Callbacks::
++		/// choose_codec). Set before a browser can connect; called on a bridge thread.
++		void SetCodecChooser(std::function<chiaki_bridge::VideoCodec(bool browser_h265)> chooser);
++		/// One line for whoever is at the browser. From any thread.
++		void Notify(const QString &text) { core.Notify(text.toStdString()); }
+ 
+ 		chiaki_bridge::Bridge &Core() { return core; }
+ 		QString Pin() const { return QString::fromStdString(core.Pin()); }
+@@ -47,7 +67,8 @@ class BridgeHost : public QObject
+ 
+ 		// ----- called by StreamSession -----
+ 		/// The session is running: media from it goes to the browser, the browser's input to it.
+-		void Attach(StreamSession *session);
++		/// codec: what the console was asked for.
++		void Attach(StreamSession *session, chiaki_bridge::VideoCodec codec = chiaki_bridge::VideoCodec::H264);
+ 		/// The session is ending. After this returns the bridge calls nothing in the session.
+ 		void Detach(StreamSession *session);
+ 		// called on chiaki's threads, as the samples arrive
+@@ -67,15 +88,19 @@ class BridgeHost : public QObject
+ 		void OnInput(const chiaki_bridge::InputEvent &event);
+ 		void OnViewer(bool playing, const std::string &who);
+ 		void OnKeyframeNeeded();
++		chiaki_bridge::VideoCodec OnChooseCodec(bool browser_h265);
+ 
+ 		static std::atomic<BridgeHost *> instance;
+ 
+ 		chiaki_bridge::Bridge core;
+ 		BridgeWindow *window = nullptr;
+ 
+-		std::mutex session_mutex; // guards session and viewer_playing
++		std::mutex session_mutex; // guards session, session_codec, viewer_playing and chooser
+ 		StreamSession *session = nullptr;
++		chiaki_bridge::VideoCodec session_codec = chiaki_bridge::VideoCodec::H264;
+ 		bool viewer_playing = false;
++		std::function<chiaki_bridge::VideoCodec(bool)> chooser;
++		std::atomic<CodecPolicy> policy { CodecPolicy::H264 };
+ 		void *mac_activity = nullptr; // macOS: keeps App Nap and sleep away while a browser plays
+ };
+ 
+diff --git a/gui/include/bridgeserver.h b/gui/include/bridgeserver.h
+new file mode 100644
+index 0000000..a0229e0
+--- /dev/null
++++ b/gui/include/bridgeserver.h
+@@ -0,0 +1,128 @@
++// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
++
++// Browser play as a server: a computer with no screen (a cloud server, a small box next to
++// the router) that connects to the PS5 over the network and plays it in a web browser.
++//
++// It is browser play (bridgehost.h) without chiaki-ng's windows around it:
++//   - nothing is decoded, shown or played on the server; the browser is the only screen;
++//   - nobody is at the server to press Connect, so the PS5 is woken and connected when a
++//     browser gives the PIN, and let go a while after the browser has left;
++//   - the browser says whether it can play H.265, and the PS5 is asked for H.265 or H.264
++//     accordingly.
++//
++// The program is ps5-bridge (servermain.cpp):
++//   ps5-bridge setup    asks how to reach the PS5 and pairs with it (once)
++//   ps5-bridge run      the server itself (what the system service starts)
++//   ps5-bridge show     the link, the PIN and the settings
++//   ps5-bridge check    checks this installation without a PS5
++
++#ifndef CHIAKI_BRIDGESERVER_H
++#define CHIAKI_BRIDGESERVER_H
++
++#include <chiaki/session.h>
++
++#include <QElapsedTimer>
++#include <QFuture>
++#include <QFutureWatcher>
++#include <QObject>
++#include <QString>
++#include <QTimer>
++
++#include <atomic>
++
++class BridgeHost;
++class Settings;
++class StreamSession;
++struct StreamSessionConnectInfo;
++
++/// The server's own settings: one small file, ServerConfig::Path().
++struct ServerConfig
++{
++	// [web]
++	int port = 8090;
++	QString bind = QStringLiteral("0.0.0.0");
++	QString pin;                 // six digits; empty: a new one at every start
++	int udp_first = 0;           // UDP ports for the picture; 0: any
++	int udp_last = 0;
++	QString public_url;          // "https://203-0-113-7.sslip.io": only shown, never used
++	// [ps5]
++	QString route = QStringLiteral("direct"); // "direct": an address; "psn": through PlayStation Network
++	QString host;                // direct: the address of the PS5 (the home's public address)
++	QString nickname;            // the PS5's name
++	QString duid;                // psn: the PS5's id at PlayStation Network
++	QString passcode;            // the four-digit login passcode of the PS5's user, if it has one
++	// [stream]
++	QString codec = QStringLiteral("auto"); // "auto": H.265 for browsers that play it; "h264"
++	int resolution = 720;        // 360, 540, 720 or 1080
++	int fps = 60;                // 30 or 60
++	int bitrate = 8000;          // kbit/s; 0: chiaki's default for the resolution
++	// [idle]
++	int idle_seconds = 60;       // the PS5 is let go this long after the browser has left
++	bool sleep_when_idle = false; // and put into rest mode then
++
++	static QString Path();
++	static ServerConfig Load();
++	void Save() const;
++	/// Empty when everything needed to connect is there, otherwise what is missing.
++	QString Missing(Settings *settings) const;
++};
++
++class BridgeServer : public QObject
++{
++	Q_OBJECT
++
++	public:
++		BridgeServer(Settings *settings, const ServerConfig &config, QObject *parent = nullptr);
++		~BridgeServer() override;
++
++		/// Starts the web page and waits for browsers. false and *error when the port is taken.
++		bool Start(QString *error);
++		/// Lets the PS5 go (before the program ends).
++		void Shutdown();
++
++		BridgeHost *Host() const { return host; }
++		/// Fills in what a session on a server needs: the picture's size and codec from the
++		/// settings, software decoder (never used), no sound, no controller features.
++		static void PrepareConnectInfo(StreamSessionConnectInfo *info, const ServerConfig &config, bool h265);
++
++	private slots:
++		void OnViewerChanged(bool playing, const QString &who);
++		void OnPsnConnectFinished();
++
++	private:
++		void BeginSession();
++		void TryConnect();
++		void ConnectDirect(bool h265);
++		void ConnectPsn(bool h265);
++		void RefreshPsnToken();
++		void Wire(StreamSession *s);
++		void DestroySession(bool sleep_console);
++		void Failed(const QString &why, bool final_now = false);
++		void Say(const QString &text);
++		void OnSessionQuit(StreamSession *s, ChiakiQuitReason reason, const QString &reason_str);
++		void OnConnectedChanged(StreamSession *s);
++
++		Settings *settings;
++		ServerConfig config;
++		BridgeHost *host = nullptr;
++
++		StreamSession *session = nullptr;
++		bool session_h265 = false;
++		bool session_connected = false;
++		bool viewer_playing = false;
++		bool console_ps5 = true;
++		std::atomic<bool> next_h265 { false }; // what the browser that gave the PIN last can play
++		int attempt = 0;
++		QElapsedTimer connect_clock;  // since BeginSession
++		QTimer idle_timer;
++		QTimer retry_timer;
++		bool refreshing_token = false;
++
++		QFutureWatcher<ChiakiErrorCode> psn_watcher;
++		StreamSession *psn_session = nullptr; // the session psn_watcher's thread works on
++};
++
++/// ps5-bridge's commands. Returns the program's exit code.
++int BridgeServerMain(int argc, char *argv[]);
++
++#endif // CHIAKI_BRIDGESERVER_H
+diff --git a/gui/include/streamsession.h b/gui/include/streamsession.h
+index a499296..a90c649 100755
+--- a/gui/include/streamsession.h
++++ b/gui/include/streamsession.h
+@@ -97,6 +97,9 @@ class SdeckHapticsWorker;
+ 		bool mouse_touch_enabled;
+ 		bool enable_dualsense;
+ 		bool auto_regist;
++		/// Browser play on a server: the picture and the sound go to the browser only; nothing
++		/// is decoded, shown or played on this computer.
++		bool bridge_only = false;
+ 		float haptic_override;
+ 		ChiakiDisableAudioVideo audio_video_disabled;
+ 		RumbleHapticsIntensity rumble_haptics_intensity;
+@@ -228,7 +231,10 @@ class StreamSession : public QObject
+ 		// computer's so that neither can capture or release the other
+ 		KbmInput *kbm_remote = nullptr;
+ 		ChiakiAudioSink bridge_audio_inner = {}; // the sound goes on to here after the browser's copy
++		bool bridge_h265 = false; // the console was asked for H.265
++		bool bridge_only = false; // the server: no picture and no sound on this computer
+ 		static bool BridgeVideoSampleCb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user);
++		static bool BridgeOnlyVideoSampleCb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user);
+ 		static void BridgeAudioHeaderCb(ChiakiAudioHeader *header, void *user);
+ 		static void BridgeAudioFrameCb(uint8_t *buf, size_t buf_size, void *user);
+ #endif
+diff --git a/gui/src/bridgehost.cpp b/gui/src/bridgehost.cpp
+index e6dc79e..975005f 100644
+--- a/gui/src/bridgehost.cpp
++++ b/gui/src/bridgehost.cpp
+@@ -228,6 +228,7 @@ const char *const OPT_ICE = "bridge-ice";
+ const char *const OPT_ICE_USER = "bridge-ice-user";
+ const char *const OPT_ICE_PASS = "bridge-ice-pass";
+ const char *const OPT_PACING = "bridge-pacing-mbps";
++const char *const OPT_CODEC = "bridge-codec";
+ }
+ 
+ void BridgeHost::AddOptions(QCommandLineParser *parser)
+@@ -243,6 +244,9 @@ void BridgeHost::AddOptions(QCommandLineParser *parser)
+ 	parser->addOption(QCommandLineOption(OPT_ICE_PASS, "Browser play: the TURN password.", "password"));
+ 	parser->addOption(QCommandLineOption(OPT_PACING,
+ 		"Browser play: send video at no more than this many Mbit/s (default 0: no limit, lowest delay).", "mbps"));
++	parser->addOption(QCommandLineOption(OPT_CODEC,
++		"Browser play: h264 (default: every browser plays it) or settings (the codec chosen in chiaki-ng's settings; "
++		"for H.265 the browser has to be Chrome or Edge on a device with H.265 hardware decoding, or Safari).", "codec"));
+ }
+ 
+ bool BridgeHost::StartFromOptions(const QCommandLineParser &parser)
+@@ -307,6 +311,35 @@ bool BridgeHost::StartFromOptions(const QCommandLineParser &parser)
+ 		config.pacing_mbps = mbps;
+ 	}
+ 
++	CodecPolicy codec_policy = CodecPolicy::H264;
++	if(parser.isSet(OPT_CODEC))
++	{
++		const QString codec = parser.value(OPT_CODEC).toLower();
++		if(codec == QLatin1String("settings"))
++			codec_policy = CodecPolicy::Settings;
++		else if(codec != QLatin1String("h264"))
++			return fail(QObject::tr("--bridge-codec must be h264 or settings."));
++	}
++
++	QString error;
++	BridgeHost *host = Start(config, true, &error);
++	if(!host)
++	{
++		return fail(QObject::tr("Browser play could not start: %1\n\nIs chiaki-ng already open with browser play? Quit it first, "
++			"or choose another port with --bridge-port. chiaki-ng carries on without browser play.").arg(error));
++	}
++	host->SetCodecPolicy(codec_policy);
++	return true;
++}
++
++BridgeHost *BridgeHost::Start(const chiaki_bridge::Config &config, bool with_window, QString *error)
++{
++	if(instance.load())
++	{
++		if(error)
++			*error = QObject::tr("Browser play is already running.");
++		return nullptr;
++	}
+ 	// Never deleted: chiaki's threads may still hand over a sample while the application
+ 	// shuts down, and the bridge must still be there to ignore it.
+ 	BridgeHost *host = new BridgeHost();
+@@ -314,6 +347,7 @@ bool BridgeHost::StartFromOptions(const QCommandLineParser &parser)
+ 	callbacks.keyframe_needed = [host]() { host->OnKeyframeNeeded(); };
+ 	callbacks.input = [host](const chiaki_bridge::InputEvent &e) { host->OnInput(e); };
+ 	callbacks.viewer = [host](bool playing, const std::string &who) { host->OnViewer(playing, who); };
++	callbacks.choose_codec = [host](bool browser_h265) { return host->OnChooseCodec(browser_h265); };
+ 	callbacks.log = [host](const std::string &text) {
+ 		const QString t = QString::fromStdString(text);
+ 		QMetaObject::invokeMethod(host, [host, t]() {
+@@ -321,19 +355,49 @@ bool BridgeHost::StartFromOptions(const QCommandLineParser &parser)
+ 			emit host->Message(t);
+ 		}, Qt::QueuedConnection);
+ 	};
+-	std::string error;
+-	if(!host->core.Start(config, callbacks, &error))
++	std::string start_error;
++	if(!host->core.Start(config, callbacks, &start_error))
+ 	{
+-		return fail(QObject::tr("Browser play could not start: %1\n\nIs chiaki-ng already open with browser play? Quit it first, "
+-			"or choose another port with --bridge-port. chiaki-ng carries on without browser play.").arg(QString::fromStdString(error)));
++		if(error)
++			*error = QString::fromStdString(start_error);
++		// not deleted, for the same reason; it holds nothing but an idle bridge
++		return nullptr;
+ 	}
+ 
+ 	instance = host;
+ 	QObject::connect(qApp, &QCoreApplication::aboutToQuit, host, [host]() { host->core.Stop(); });
+ 	qCInfo(chiakiBridge).noquote() << "Browser play on port" << config.port << "addresses" << host->LocalUrls().join(QStringLiteral(", "));
+-	host->window = new BridgeWindow(host);
+-	host->window->show();
+-	return true;
++	if(with_window)
++	{
++		host->window = new BridgeWindow(host);
++		host->window->show();
++	}
++	return host;
++}
++
++ChiakiCodec BridgeHost::CodecForStream(ChiakiCodec wanted) const
++{
++	// The browser gets the console's picture as it is. Every browser plays H.264; H.265 only
++	// some, and none of them shows HDR this way, so HDR is asked for as plain H.265.
++	if(policy.load() == CodecPolicy::H264 || wanted == CHIAKI_CODEC_H264)
++		return CHIAKI_CODEC_H264;
++	return CHIAKI_CODEC_H265;
++}
++
++void BridgeHost::SetCodecChooser(std::function<chiaki_bridge::VideoCodec(bool)> c)
++{
++	std::lock_guard<std::mutex> lock(session_mutex);
++	chooser = std::move(c);
++}
++
++chiaki_bridge::VideoCodec BridgeHost::OnChooseCodec(bool browser_h265)
++{
++	std::lock_guard<std::mutex> lock(session_mutex);
++	if(chooser)
++		return chooser(browser_h265);
++	// The stream that is running decides. Without one, H.264: should the stream then turn out
++	// to be H.265, the bridge tells the page and it connects again by itself.
++	return session ? session_codec : chiaki_bridge::VideoCodec::H264;
+ }
+ 
+ BridgeHost::BridgeHost(QObject *parent) : QObject(parent) {}
+@@ -346,12 +410,13 @@ QStringList BridgeHost::LocalUrls() const
+ 	return urls;
+ }
+ 
+-void BridgeHost::Attach(StreamSession *s)
++void BridgeHost::Attach(StreamSession *s, chiaki_bridge::VideoCodec codec)
+ {
+ 	bool playing;
+ 	{
+ 		std::lock_guard<std::mutex> lock(session_mutex);
+ 		session = s;
++		session_codec = codec;
+ 		playing = viewer_playing;
+ 	}
+ 	// the browser's input is switched on before the bridge tells the page that the stream is
+@@ -362,7 +427,7 @@ void BridgeHost::Attach(StreamSession *s)
+ 		if(k)
+ 			QMetaObject::invokeMethod(k.data(), [k]() { if(k) k->RemoteBegin(); }, Qt::AutoConnection);
+ 	}
+-	core.SetStreamAttached(true);
++	core.SetStreamAttached(true, codec);
+ }
+ 
+ void BridgeHost::Detach(StreamSession *s)
+diff --git a/gui/src/bridgeserver.cpp b/gui/src/bridgeserver.cpp
+new file mode 100644
+index 0000000..3613f6d
+--- /dev/null
++++ b/gui/src/bridgeserver.cpp
+@@ -0,0 +1,1131 @@
++// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
++
++#include "bridgeserver.h"
++
++#include "bridgehost.h"
++#include "exception.h"
++#include "host.h"
++#include "kbminput.h"
++#include "psnaccountid.h"
++#include "psntoken.h"
++#include "settings.h"
++#include "streamsession.h"
++
++#include <chiaki/discovery.h>
++#include <chiaki/log.h>
++#include <chiaki/regist.h>
++#include <chiaki/remote/holepunch.h>
++
++#include <QCoreApplication>
++#include <QDateTime>
++#include <QDir>
++#include <QFileInfo>
++#include <QLoggingCategory>
++#include <QRandomGenerator>
++#include <QRegularExpression>
++#include <QSettings>
++#include <QSocketNotifier>
++#include <QStandardPaths>
++#include <QTcpSocket>
++#include <QTextStream>
++#include <QThread>
++#include <QUrl>
++#include <QUrlQuery>
++#include <QtConcurrent>
++
++#include <csignal>
++#include <cstdio>
++#include <functional>
++#include <optional>
++
++#ifndef Q_OS_WIN
++#include <unistd.h>
++#endif
++
++Q_LOGGING_CATEGORY(chiakiServer, "chiaki.server", QtInfoMsg);
++
++namespace
++{
++/// A browser is waiting: this long is tried before it is told that the PS5 cannot be reached.
++/// A PS5 in rest mode takes up to a minute to wake and answer.
++const int CONNECT_WINDOW_MS = 150 * 1000;
++const int RETRY_MS = 4000;
++
++ChiakiLog *PlainLog()
++{
++	static ChiakiLog log;
++	static bool made = false;
++	if(!made)
++	{
++		chiaki_log_init(&log, CHIAKI_LOG_ALL & ~(CHIAKI_LOG_VERBOSE | CHIAKI_LOG_DEBUG), chiaki_log_cb_print, nullptr);
++		made = true;
++	}
++	return &log;
++}
++
++QString RandomPin()
++{
++	return QStringLiteral("%1").arg(QRandomGenerator::system()->bounded(1000000), 6, 10, QLatin1Char('0'));
++}
++} // namespace
++
++// --------------------------------------------------------------------------------------
++// The settings file
++// --------------------------------------------------------------------------------------
++
++QString ServerConfig::Path()
++{
++	const QString from_env = qEnvironmentVariable("PS5_BRIDGE_CONFIG");
++	if(!from_env.isEmpty())
++		return from_env;
++	return QDir(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)).filePath(QStringLiteral("ps5-bridge/server.ini"));
++}
++
++ServerConfig ServerConfig::Load()
++{
++	ServerConfig c;
++	QSettings s(Path(), QSettings::IniFormat);
++	c.port = s.value("web/port", c.port).toInt();
++	c.bind = s.value("web/bind", c.bind).toString();
++	c.pin = s.value("web/pin", c.pin).toString().trimmed();
++	c.udp_first = s.value("web/udp_first", c.udp_first).toInt();
++	c.udp_last = s.value("web/udp_last", c.udp_last).toInt();
++	c.public_url = s.value("web/public_url", c.public_url).toString().trimmed();
++	c.route = s.value("ps5/route", c.route).toString().trimmed().toLower();
++	c.host = s.value("ps5/host", c.host).toString().trimmed();
++	c.nickname = s.value("ps5/nickname", c.nickname).toString();
++	c.duid = s.value("ps5/duid", c.duid).toString().trimmed();
++	c.passcode = s.value("ps5/passcode", c.passcode).toString().trimmed();
++	c.codec = s.value("stream/codec", c.codec).toString().trimmed().toLower();
++	c.resolution = s.value("stream/resolution", c.resolution).toInt();
++	c.fps = s.value("stream/fps", c.fps).toInt();
++	c.bitrate = s.value("stream/bitrate", c.bitrate).toInt();
++	c.idle_seconds = s.value("idle/seconds", c.idle_seconds).toInt();
++	c.sleep_when_idle = s.value("idle/sleep_ps5", c.sleep_when_idle).toBool();
++
++	// anything out of range goes back to what works
++	if(c.port < 1 || c.port > 65535)
++		c.port = 8090;
++	if(!QRegularExpression(QStringLiteral("^\\d{6}$")).match(c.pin).hasMatch())
++		c.pin.clear();
++	if(c.udp_first < 1024 || c.udp_last > 65535 || c.udp_last < c.udp_first)
++		c.udp_first = c.udp_last = 0;
++	if(c.route != QLatin1String("psn"))
++		c.route = QStringLiteral("direct");
++	if(c.codec != QLatin1String("h264"))
++		c.codec = QStringLiteral("auto");
++	if(c.resolution != 360 && c.resolution != 540 && c.resolution != 720 && c.resolution != 1080)
++		c.resolution = 720;
++	if(c.fps != 30)
++		c.fps = 60;
++	if(c.bitrate < 0 || c.bitrate > 100000)
++		c.bitrate = 8000;
++	if(c.idle_seconds < 0 || c.idle_seconds > 24 * 3600)
++		c.idle_seconds = 60;
++	if(!QRegularExpression(QStringLiteral("^\\d{4}$")).match(c.passcode).hasMatch())
++		c.passcode.clear();
++	return c;
++}
++
++void ServerConfig::Save() const
++{
++	QDir().mkpath(QFileInfo(Path()).absolutePath());
++	QSettings s(Path(), QSettings::IniFormat);
++	s.setValue("web/port", port);
++	s.setValue("web/bind", bind);
++	s.setValue("web/pin", pin);
++	s.setValue("web/udp_first", udp_first);
++	s.setValue("web/udp_last", udp_last);
++	s.setValue("web/public_url", public_url);
++	s.setValue("ps5/route", route);
++	s.setValue("ps5/host", host);
++	s.setValue("ps5/nickname", nickname);
++	s.setValue("ps5/duid", duid);
++	s.setValue("ps5/passcode", passcode);
++	s.setValue("stream/codec", codec);
++	s.setValue("stream/resolution", resolution);
++	s.setValue("stream/fps", fps);
++	s.setValue("stream/bitrate", bitrate);
++	s.setValue("idle/seconds", idle_seconds);
++	s.setValue("idle/sleep_ps5", sleep_when_idle);
++	s.sync();
++#ifndef Q_OS_WIN
++	// the PIN is in it
++	QFile::setPermissions(Path(), QFileDevice::ReadOwner | QFileDevice::WriteOwner);
++#endif
++}
++
++QString ServerConfig::Missing(Settings *settings) const
++{
++	if(route == QLatin1String("psn"))
++	{
++		if(settings->GetPsnRefreshToken().isEmpty() || settings->GetPsnAccountId().isEmpty())
++			return QStringLiteral("the PlayStation Network sign-in");
++		if(duid.isEmpty())
++			return QStringLiteral("the choice of PS5");
++		return QString();
++	}
++	if(host.isEmpty())
++		return QStringLiteral("the PS5's address");
++	for(const RegisteredHost &h : settings->GetRegisteredHosts())
++	{
++		if(nickname.isEmpty() || h.GetServerNickname() == nickname)
++			return QString();
++	}
++	return QStringLiteral("the pairing with the PS5");
++}
++
++// --------------------------------------------------------------------------------------
++// The server
++// --------------------------------------------------------------------------------------
++
++BridgeServer::BridgeServer(Settings *settings, const ServerConfig &config, QObject *parent)
++	: QObject(parent), settings(settings), config(config)
++{
++	idle_timer.setSingleShot(true);
++	connect(&idle_timer, &QTimer::timeout, this, [this]() {
++		if(viewer_playing || !session)
++			return;
++		qCInfo(chiakiServer).noquote() << "Nobody is playing: letting the PS5 go";
++		DestroySession(this->config.sleep_when_idle);
++	});
++	retry_timer.setSingleShot(true);
++	connect(&retry_timer, &QTimer::timeout, this, &BridgeServer::TryConnect);
++	connect(&psn_watcher, &QFutureWatcher<ChiakiErrorCode>::finished, this, &BridgeServer::OnPsnConnectFinished);
++}
++
++BridgeServer::~BridgeServer()
++{
++	Shutdown();
++}
++
++bool BridgeServer::Start(QString *error)
++{
++	chiaki_bridge::Config bc;
++	bc.port = static_cast<uint16_t>(config.port);
++	bc.bind_address = config.bind.toStdString();
++	bc.pin = config.pin.toStdString();
++	bc.on_demand = true;
++	if(config.udp_first)
++	{
++		bc.ice_port_begin = static_cast<uint16_t>(config.udp_first);
++		bc.ice_port_end = static_cast<uint16_t>(config.udp_last);
++	}
++	host = BridgeHost::Start(bc, false, error);
++	if(!host)
++		return false;
++	// the codec asked of the console is the one chosen for the browser, below
++	host->SetCodecPolicy(BridgeHost::CodecPolicy::Settings);
++
++	// Is the console a PS5? Only a PS5 has H.265.
++	console_ps5 = true;
++	if(config.route != QLatin1String("psn"))
++	{
++		for(const RegisteredHost &h : settings->GetRegisteredHosts())
++		{
++			if(config.nickname.isEmpty() || h.GetServerNickname() == config.nickname)
++			{
++				console_ps5 = chiaki_target_is_ps5(h.GetTarget());
++				break;
++			}
++		}
++	}
++	const bool allow_h265 = console_ps5 && config.codec != QLatin1String("h264");
++	// On a bridge thread, when a browser has given the PIN. The session that follows (or the
++	// one that is running) has to have this codec: see OnViewerChanged.
++	host->SetCodecChooser([this, allow_h265](bool browser_h265) {
++		const bool h265 = allow_h265 && browser_h265;
++		next_h265.store(h265);
++		return h265 ? chiaki_bridge::VideoCodec::H265 : chiaki_bridge::VideoCodec::H264;
++	});
++	connect(host, &BridgeHost::ViewerChanged, this, &BridgeServer::OnViewerChanged);
++
++	const QString missing = config.Missing(settings);
++	if(!missing.isEmpty())
++		Say(QStringLiteral("This server is not set up for a PS5 yet (%1 is missing). On the server, run: ps5-bridge setup").arg(missing));
++	return true;
++}
++
++void BridgeServer::Shutdown()
++{
++	idle_timer.stop();
++	retry_timer.stop();
++	viewer_playing = false;
++	DestroySession(false);
++	// the bridge host outlives this object: it must not ask it anything any more
++	if(host)
++	{
++		host->disconnect(this);
++		host->SetCodecChooser(nullptr);
++	}
++}
++
++void BridgeServer::Say(const QString &text)
++{
++	if(!text.isEmpty())
++		qCInfo(chiakiServer).noquote() << text;
++	if(host)
++		host->Notify(text);
++}
++
++void BridgeServer::OnViewerChanged(bool playing, const QString &who)
++{
++	viewer_playing = playing;
++	if(!playing)
++	{
++		qCInfo(chiakiServer).noquote() << "The browser has left";
++		retry_timer.stop();
++		if(session)
++			idle_timer.start(config.idle_seconds * 1000);
++		// what was said to that browser is not for the next one
++		if(host && config.Missing(settings).isEmpty())
++			host->Notify(QString());
++		return;
++	}
++	qCInfo(chiakiServer).noquote() << "A browser is playing from" << who << (next_h265.load() ? "(H.265)" : "(H.264)");
++	idle_timer.stop();
++	if(session && session_h265 != next_h265.load())
++	{
++		// the stream that was kept running has the codec of the browser before this one
++		qCInfo(chiakiServer).noquote() << "This browser needs the other video codec: connecting to the PS5 again";
++		DestroySession(false);
++	}
++	if(session)
++	{
++		// still there from a moment ago: it carries on (the bridge asks for a keyframe)
++		if(session_connected)
++			Say(QString());
++		return;
++	}
++	BeginSession();
++}
++
++void BridgeServer::BeginSession()
++{
++	const QString missing = config.Missing(settings);
++	if(!missing.isEmpty())
++	{
++		Say(QStringLiteral("This server is not set up for a PS5 yet (%1 is missing). On the server, run: ps5-bridge setup").arg(missing));
++		return;
++	}
++	attempt = 0;
++	connect_clock.start();
++	TryConnect();
++}
++
++void BridgeServer::PrepareConnectInfo(StreamSessionConnectInfo *info, const ServerConfig &config, bool h265)
++{
++	ChiakiVideoResolutionPreset resolution = CHIAKI_VIDEO_RESOLUTION_PRESET_720p;
++	switch(config.resolution)
++	{
++		case 360: resolution = CHIAKI_VIDEO_RESOLUTION_PRESET_360p; break;
++		case 540: resolution = CHIAKI_VIDEO_RESOLUTION_PRESET_540p; break;
++		case 1080: resolution = CHIAKI_VIDEO_RESOLUTION_PRESET_1080p; break;
++		default: break;
++	}
++	ChiakiConnectVideoProfile profile = {};
++	chiaki_connect_video_profile_preset(&profile, resolution, config.fps == 30 ? CHIAKI_VIDEO_FPS_PRESET_30 : CHIAKI_VIDEO_FPS_PRESET_60);
++	if(config.bitrate > 0)
++		profile.bitrate = static_cast<unsigned int>(config.bitrate);
++	profile.codec = h265 ? CHIAKI_CODEC_H265 : CHIAKI_CODEC_H264;
++	info->video_profile = profile;
++	info->decoder = Decoder::Ffmpeg;
++	info->hw_decoder.clear();      // a software decoder object that is never given a frame
++	info->hw_device_ctx = nullptr;
++	info->audio_out_device.clear();
++	info->audio_in_device.clear();
++	info->enable_dualsense = false; // no haptics, no adaptive triggers: there is no controller here
++	info->fullscreen = info->zoom = info->stretch = false;
++	info->bridge_only = true;
++}
++
++void BridgeServer::TryConnect()
++{
++	if(session || !viewer_playing || refreshing_token)
++		return;
++	attempt++;
++	const bool h265 = next_h265.load();
++	try
++	{
++		if(config.route == QLatin1String("psn"))
++			ConnectPsn(h265);
++		else
++			ConnectDirect(h265);
++	}
++	catch(const Exception &e)
++	{
++		if(session)
++		{
++			// made, but it could not be started
++			StreamSession *s = session;
++			session = nullptr;
++			s->disconnect(this);
++			delete s;
++		}
++		Failed(QString::fromLocal8Bit(e.what()));
++	}
++}
++
++void BridgeServer::ConnectDirect(bool h265)
++{
++	std::optional<RegisteredHost> match;
++	for(const RegisteredHost &h : settings->GetRegisteredHosts())
++	{
++		if(config.nickname.isEmpty() || h.GetServerNickname() == config.nickname)
++		{
++			match.emplace(h);
++			break;
++		}
++	}
++	if(!match)
++	{
++		Failed(QStringLiteral("this server is not paired with the PS5 (on the server, run: ps5-bridge setup)"), true);
++		return;
++	}
++	const RegisteredHost &registered = *match;
++	const bool ps5 = chiaki_target_is_ps5(registered.GetTarget());
++
++	// Wake it. A PS5 that is on ignores this; one in rest mode starts up and answers within
++	// the minute, and the tries that follow find it.
++	{
++		QByteArray key = registered.GetRPRegistKey();
++		const int zero = key.indexOf('\0');
++		if(zero >= 0)
++			key.truncate(zero);
++		bool ok = false;
++		const uint64_t credential = QString::fromUtf8(key).toULongLong(&ok, 16);
++		if(ok && key.size() <= 8)
++		{
++			const ChiakiErrorCode err = chiaki_discovery_wakeup(PlainLog(), nullptr, config.host.toUtf8().constData(), credential, ps5);
++			if(err != CHIAKI_ERR_SUCCESS)
++				qCWarning(chiakiServer).noquote() << "The wake-up packet could not be sent:" << chiaki_error_string(err);
++		}
++	}
++
++	StreamSessionConnectInfo info(settings, registered.GetTarget(), config.host, registered.GetServerNickname(),
++		registered.GetRPRegistKey(), registered.GetRPKey(), config.passcode, QString(), false, false, false, false);
++	PrepareConnectInfo(&info, config, h265 && ps5);
++	session = new StreamSession(info, this);
++	session_h265 = h265 && ps5;
++	session_connected = false;
++	Wire(session);
++	session->Start();
++	Say(attempt <= 1
++		? QStringLiteral("Connecting to the PS5 …")
++		: QStringLiteral("Waiting for the PS5 to answer (try %1). A PS5 in rest mode takes up to a minute to wake …").arg(attempt));
++}
++
++void BridgeServer::ConnectPsn(bool h265)
++{
++	// the sign-in is renewed about every hour
++	const QString expiry_text = settings->GetPsnAuthTokenExpiry();
++	const QDateTime expiry = QDateTime::fromString(expiry_text, settings->GetTimeFormat());
++	if(expiry_text.isEmpty() || !expiry.isValid() || QDateTime::currentDateTime().addSecs(120) >= expiry)
++	{
++		attempt--; // this was no try at the PS5
++		RefreshPsnToken();
++		return;
++	}
++
++	StreamSessionConnectInfo info(settings, CHIAKI_TARGET_PS5_1, QString(), config.nickname,
++		QByteArray(), QByteArray(), config.passcode, config.duid, false, false, false, false);
++	PrepareConnectInfo(&info, config, h265);
++	session = new StreamSession(info, this);
++	session_h265 = h265;
++	session_connected = false;
++	Wire(session);
++	Say(attempt <= 1
++		? QStringLiteral("Reaching the PS5 through PlayStation Network …")
++		: QStringLiteral("Reaching the PS5 through PlayStation Network (try %1) …").arg(attempt));
++
++	// finding the way to the console takes seconds: on another thread
++	StreamSession *s = session;
++	const QString duid = config.duid;
++	psn_session = s;
++	psn_watcher.setFuture(QtConcurrent::run([s, duid]() { return s->ConnectPsnConnection(duid, true); }));
++}
++
++void BridgeServer::OnPsnConnectFinished()
++{
++	StreamSession *s = psn_session;
++	psn_session = nullptr;
++	if(!s || s != session)
++		return; // it was given up meanwhile (DestroySession waited for the thread)
++	const ChiakiErrorCode err = psn_watcher.result();
++	if(err == CHIAKI_ERR_SUCCESS)
++	{
++		try
++		{
++			session->Start();
++			Say(QStringLiteral("The PS5 answered. Starting the stream …"));
++		}
++		catch(const Exception &e)
++		{
++			DestroySession(false);
++			Failed(QString::fromLocal8Bit(e.what()));
++		}
++		return;
++	}
++	DestroySession(false);
++	if(err == CHIAKI_ERR_HOST_DOWN)
++		Failed(QStringLiteral("the PS5 did not answer through PlayStation Network. Is it on or in rest mode, with "
++			"\"Stay Connected to the Internet\" and \"Enable Turning On PS5 from Network\" switched on?"));
++	else if(err == CHIAKI_ERR_HOST_UNREACH)
++		Failed(QStringLiteral("the PS5 answered, but its network and this server could not be joined directly. "
++			"The home router may need its ports forwarded (the direct route)"));
++	else
++		Failed(QStringLiteral("PlayStation Network: %1").arg(QString::fromLocal8Bit(chiaki_error_string(err))));
++}
++
++void BridgeServer::RefreshPsnToken()
++{
++	const QString refresh = settings->GetPsnRefreshToken();
++	if(refresh.isEmpty())
++	{
++		Failed(QStringLiteral("this server is not signed in to PlayStation Network (on the server, run: ps5-bridge setup)"), true);
++		return;
++	}
++	refreshing_token = true;
++	Say(QStringLiteral("Renewing the PlayStation Network sign-in …"));
++	PSNToken *token = new PSNToken(settings, this);
++	connect(token, &PSNToken::PSNTokenSuccess, this, [this]() {
++		refreshing_token = false;
++		settings->Sync();
++		QTimer::singleShot(0, this, &BridgeServer::TryConnect);
++	});
++	connect(token, &PSNToken::UnauthorizedError, this, [this]() {
++		refreshing_token = false;
++		Failed(QStringLiteral("the PlayStation Network sign-in has run out. On the server, run: ps5-bridge setup"), true);
++	});
++	connect(token, &PSNToken::PSNTokenError, this, [this](const QString &error) {
++		if(!refreshing_token)
++			return; // UnauthorizedError has said it already
++		refreshing_token = false;
++		qCWarning(chiakiServer).noquote() << error;
++		Failed(QStringLiteral("the PlayStation Network sign-in could not be renewed"));
++	});
++	connect(token, &PSNToken::Finished, token, &QObject::deleteLater);
++	token->RefreshPsnToken(refresh);
++}
++
++void BridgeServer::Wire(StreamSession *s)
++{
++	// Never from inside the session's own signal: what follows may delete it.
++	connect(s, &StreamSession::SessionQuit, this, [this, s](ChiakiQuitReason reason, const QString &reason_str) {
++		QMetaObject::invokeMethod(this, [this, s, reason, reason_str]() { OnSessionQuit(s, reason, reason_str); }, Qt::QueuedConnection);
++	});
++	connect(s, &StreamSession::ConnectedChanged, this, [this, s]() {
++		QMetaObject::invokeMethod(this, [this, s]() { OnConnectedChanged(s); }, Qt::QueuedConnection);
++	});
++	connect(s, &StreamSession::LoginPINRequested, this, [this, s](bool incorrect) {
++		if(s != session)
++			return;
++		if(!config.passcode.isEmpty() && !incorrect)
++		{
++			s->SetLoginPIN(config.passcode);
++			return;
++		}
++		QMetaObject::invokeMethod(this, [this, s, incorrect]() {
++			if(s != session)
++				return;
++			DestroySession(false);
++			Failed(incorrect
++				? QStringLiteral("the PS5 refused the login passcode in the server's settings")
++				: QStringLiteral("the PS5 asks for its user's login passcode. Put it in the server's settings (passcode), or take the passcode off that user on the PS5"), true);
++		}, Qt::QueuedConnection);
++	});
++}
++
++void BridgeServer::OnConnectedChanged(StreamSession *s)
++{
++	if(s != session || !session->IsConnected() || session_connected)
++		return;
++	session_connected = true;
++	retry_timer.stop();
++	qCInfo(chiakiServer).noquote() << "The PS5 stream is running:" << config.resolution << "p," << config.fps << "fps,"
++		<< (session_h265 ? "H.265" : "H.264");
++	Say(QString());
++	if(!viewer_playing)
++		idle_timer.start(config.idle_seconds * 1000);
++}
++
++void BridgeServer::OnSessionQuit(StreamSession *s, ChiakiQuitReason reason, const QString &reason_str)
++{
++	if(s != session)
++		return;
++	const bool was_connected = session_connected;
++	QString why = QString::fromLocal8Bit(chiaki_quit_reason_string(reason));
++	if(!reason_str.isEmpty())
++		why += QStringLiteral(" (%1)").arg(reason_str);
++	qCInfo(chiakiServer).noquote() << "The PS5 session ended:" << why;
++	DestroySession(false);
++	if(!viewer_playing)
++		return;
++	if(was_connected)
++	{
++		// it was running and dropped: from the start again, with a new minute to do it in
++		qCInfo(chiakiServer).noquote() << "A browser is still there: connecting to the PS5 again";
++		attempt = 0;
++		connect_clock.start();
++		Say(QStringLiteral("The PS5 stream stopped (%1). Connecting again …").arg(why));
++		retry_timer.start(1500);
++		return;
++	}
++	Failed(why);
++}
++
++void BridgeServer::Failed(const QString &why, bool final_now)
++{
++	if(!viewer_playing)
++		return;
++	if(!final_now && connect_clock.isValid() && connect_clock.elapsed() < CONNECT_WINDOW_MS)
++	{
++		qCInfo(chiakiServer).noquote() << "Not connected yet:" << why << "- trying again";
++		retry_timer.start(RETRY_MS);
++		return;
++	}
++	Say(QStringLiteral("The PS5 could not be reached: %1. Press Disconnect, then Connect, to try again.").arg(why));
++}
++
++void BridgeServer::DestroySession(bool sleep_console)
++{
++	retry_timer.stop();
++	StreamSession *s = session;
++	if(!s)
++		return;
++	session = nullptr;
++	session_connected = false;
++	s->disconnect(this);
++	if(psn_session == s)
++	{
++		// its thread is still finding the way to the console: stop that first
++		s->CancelPsnConnection(true);
++		psn_watcher.waitForFinished();
++		psn_session = nullptr;
++	}
++	if(sleep_console && s->IsConnected())
++	{
++		qCInfo(chiakiServer).noquote() << "Putting the PS5 into rest mode";
++		s->GoToBed();
++		QThread::msleep(300); // a moment for the message to leave
++	}
++	// the destructor stops the session and waits for its thread
++	delete s;
++}
++
++// --------------------------------------------------------------------------------------
++// ps5-bridge setup: questions in the terminal
++// --------------------------------------------------------------------------------------
++
++namespace
++{
++
++QTextStream &Out()
++{
++	static QTextStream out(stdout);
++	return out;
++}
++
++QString Ask(const QString &question, const QString &fallback = QString())
++{
++	static QTextStream in(stdin);
++	Out() << question;
++	if(!fallback.isEmpty())
++		Out() << " [" << fallback << "]";
++	Out() << ": " << Qt::flush;
++	const QString line = in.readLine();
++	if(line.isNull())
++	{
++		Out() << "\n(no more input)\n" << Qt::flush;
++		return QString();
++	}
++	const QString answer = line.trimmed();
++	return answer.isEmpty() ? fallback : answer;
++}
++
++/// Lets Qt work (network answers, callbacks) until done() or the time is up.
++bool WaitFor(const std::function<bool()> &done, int timeout_ms)
++{
++	QElapsedTimer clock;
++	clock.start();
++	while(!done())
++	{
++		if(clock.elapsed() > timeout_ms)
++			return false;
++		QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
++		QThread::msleep(10);
++	}
++	return true;
++}
++
++/// Signs in to PlayStation Network: the address to open is printed, the person signs in in
++/// their own browser and pastes back the address it ends on. The password never comes here.
++bool PsnSignIn(Settings *settings)
++{
++	size_t duid_size = CHIAKI_DUID_STR_SIZE;
++	char duid[CHIAKI_DUID_STR_SIZE] = {};
++	if(chiaki_holepunch_generate_client_device_uid(duid, &duid_size) != CHIAKI_ERR_SUCCESS)
++	{
++		Out() << "Could not make a device id for the sign-in.\n";
++		return false;
++	}
++	const QUrl login(PSNAuth::LOGIN_URL + "duid=" + QString::fromLatin1(duid) + "&");
++	Out() << "\nSign in to PlayStation Network with the account that is on the PS5:\n\n"
++		<< "  1. Open this address in a browser on any computer or phone:\n\n"
++		<< login.toString(QUrl::FullyEncoded) << "\n\n"
++		<< "  2. Sign in there. The page that follows looks empty (or says \"redirect\").\n"
++		<< "  3. Copy that page's whole address from the address bar. It starts with\n"
++		<< "     " << QString::fromStdString(PSNAuth::REDIRECT_PAGE) << "\n\n" << Qt::flush;
++	for(int tries = 0; tries < 3; tries++)
++	{
++		const QString pasted = Ask(QStringLiteral("Paste that address here"));
++		if(pasted.isEmpty())
++			return false;
++		if(!pasted.startsWith(QString::fromStdString(PSNAuth::REDIRECT_PAGE)))
++		{
++			Out() << "That is not the address of the page after signing in. It starts with "
++				<< QString::fromStdString(PSNAuth::REDIRECT_PAGE) << "\n";
++			continue;
++		}
++		const QString code = QUrlQuery(QUrl(pasted)).queryItemValue(QStringLiteral("code"));
++		if(code.isEmpty())
++		{
++			Out() << "That address has no sign-in code in it (\"code=\"). Copy it again, all of it.\n";
++			continue;
++		}
++		int state = 0; // 1 done, 2 failed
++		QString problem;
++		PSNAccountID account(settings);
++		QObject::connect(&account, &PSNAccountID::AccountIDResponse, &account, [&state](const QString &) { state = 1; });
++		QObject::connect(&account, &PSNAccountID::AccountIDError, &account, [&state, &problem](const QString &url, const QString &error) {
++			Q_UNUSED(url);
++			problem = error;
++			state = 2;
++		});
++		account.GetPsnAccountId(code);
++		if(!WaitFor([&state]() { return state != 0; }, 30000))
++		{
++			Out() << "PlayStation Network did not answer in time.\n";
++			return false;
++		}
++		if(state == 1)
++		{
++			settings->Sync();
++			Out() << "Signed in.\n" << Qt::flush;
++			return true;
++		}
++		Out() << "PlayStation Network refused the sign-in code (" << problem << "). A code works once and only for a few minutes: sign in again and paste the new address.\n";
++	}
++	return false;
++}
++
++struct RegistResult
++{
++	std::atomic<int> state { 0 }; // 1 success, 2 failed
++	ChiakiRegisteredHost host;
++};
++
++void RegistCb(ChiakiRegistEvent *event, void *user)
++{
++	RegistResult *r = static_cast<RegistResult *>(user);
++	if(event->type == CHIAKI_REGIST_EVENT_TYPE_FINISHED_SUCCESS && event->registered_host)
++	{
++		r->host = *event->registered_host;
++		r->state = 1;
++	}
++	else
++		r->state = 2;
++}
++
++bool SetupDirect(Settings *settings, ServerConfig *config)
++{
++	Out() << "\nThe direct route: this server connects to the address of the home where the PS5 is.\n"
++		<< "On that home's router these ports have to be forwarded to the PS5:\n"
++		<< "  UDP 9302, UDP and TCP 9295, UDP 9296, UDP 9297\n"
++		<< "(a PS4: UDP 987 instead of 9302).\n\n";
++	const QString host = Ask(QStringLiteral("The home's public address (a number like 203.0.113.7, or a name)"), config->host);
++	if(host.isEmpty())
++		return false;
++	const QString type = Ask(QStringLiteral("Is it a PS5 or a PS4"), QStringLiteral("PS5")).toUpper();
++	const bool ps5 = !type.contains(QLatin1String("4"));
++
++	QString account = settings->GetPsnAccountId();
++	if(!account.isEmpty())
++		Out() << "Using the PlayStation Network account this server is already signed in with.\n";
++	else
++	{
++		Out() << "\nPairing needs the account's Account-ID. Either paste it (chiaki-ng shows it where the\n"
++			<< "console was registered: twelve characters ending in =), or press Enter to sign in to\n"
++			<< "PlayStation Network and have it looked up.\n";
++		account = Ask(QStringLiteral("Account-ID, or Enter to sign in"));
++		if(account.isEmpty())
++		{
++			if(!PsnSignIn(settings))
++				return false;
++			account = settings->GetPsnAccountId();
++		}
++	}
++	const QByteArray account_bytes = QByteArray::fromBase64(account.toUtf8());
++	if(account_bytes.size() != CHIAKI_PSN_ACCOUNT_ID_SIZE)
++	{
++		Out() << "That is not an Account-ID (it stands for " << CHIAKI_PSN_ACCOUNT_ID_SIZE << " bytes, written in base64).\n";
++		return false;
++	}
++
++	Out() << "\nNow, on the " << (ps5 ? "PS5: Settings > System > Remote Play > Link Device" : "PS4: Settings > Remote Play Connection Settings > Add Device")
++		<< ".\nIt shows eight digits for five minutes.\n";
++	for(int tries = 0; tries < 3; tries++)
++	{
++		QString digits = Ask(QStringLiteral("Those eight digits"));
++		digits.remove(QLatin1Char(' '));
++		if(digits.isEmpty())
++			return false;
++		if(!QRegularExpression(QStringLiteral("^\\d{8}$")).match(digits).hasMatch())
++		{
++			Out() << "Eight digits, please.\n";
++			continue;
++		}
++		ChiakiRegistInfo info = {};
++		const QByteArray host_bytes = host.toUtf8();
++		info.target = ps5 ? CHIAKI_TARGET_PS5_1 : CHIAKI_TARGET_PS4_10;
++		info.host = host_bytes.constData();
++		info.broadcast = false;
++		info.psn_online_id = nullptr;
++		memcpy(info.psn_account_id, account_bytes.constData(), CHIAKI_PSN_ACCOUNT_ID_SIZE);
++		info.pin = static_cast<uint32_t>(digits.toULong());
++		info.console_pin = 0;
++		info.holepunch_info = nullptr;
++		info.rudp = nullptr;
++
++		RegistResult result;
++		ChiakiRegist regist;
++		Out() << "Pairing with the PS5 at " << host << " …\n" << Qt::flush;
++		if(chiaki_regist_start(&regist, PlainLog(), &info, RegistCb, &result) != CHIAKI_ERR_SUCCESS)
++		{
++			Out() << "The pairing could not be started.\n";
++			return false;
++		}
++		const bool answered = WaitFor([&result]() { return result.state.load() != 0; }, 30000);
++		chiaki_regist_stop(&regist);
++		chiaki_regist_fini(&regist);
++		if(answered && result.state.load() == 1)
++		{
++			const RegisteredHost registered(result.host);
++			settings->AddRegisteredHost(registered);
++			settings->Sync();
++			config->route = QStringLiteral("direct");
++			config->host = host;
++			config->nickname = registered.GetServerNickname();
++			Out() << "Paired with \"" << config->nickname << "\".\n" << Qt::flush;
++			return true;
++		}
++		Out() << "The PS5 did not accept that. Check, in this order: the address; that the router forwards the\n"
++			<< "ports above to the PS5; that the eight digits are still on the PS5's screen; that the account\n"
++			<< "is the one signed in on the PS5.\n";
++	}
++	return false;
++}
++
++bool SetupPsn(Settings *settings, ServerConfig *config)
++{
++	Out() << "\nThe PlayStation Network route: no router settings. Sony's servers introduce this server and\n"
++		<< "the PS5 to each other, and the stream then runs directly between them. It does not work on\n"
++		<< "every home network; the direct route is the other way.\n";
++	if(settings->GetPsnRefreshToken().isEmpty() || settings->GetPsnAccountId().isEmpty()
++		|| Ask(QStringLiteral("This server is signed in already. Sign in again? (y/n)"), QStringLiteral("n")).toLower().startsWith(QLatin1Char('y')))
++	{
++		if(!PsnSignIn(settings))
++			return false;
++	}
++	ChiakiHolepunchDeviceInfo *devices = nullptr;
++	size_t count = 0;
++	Out() << "Asking PlayStation Network for the account's PS5s …\n" << Qt::flush;
++	ChiakiErrorCode err = CHIAKI_ERR_UNKNOWN;
++	for(int tries = 0; tries < 2 && err != CHIAKI_ERR_SUCCESS; tries++)
++		err = chiaki_holepunch_list_devices(settings->GetPsnAuthToken().toUtf8().constData(), CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS5, &devices, &count, PlainLog());
++	if(err != CHIAKI_ERR_SUCCESS)
++	{
++		Out() << "PlayStation Network did not give the list (" << chiaki_error_string(err) << "). Sign in again: ps5-bridge setup\n";
++		return false;
++	}
++	QList<QPair<QString, QString>> found; // name, id
++	for(size_t i = 0; i < count; i++)
++	{
++		if(!devices[i].remoteplay_enabled)
++			continue;
++		const QByteArray id(reinterpret_cast<const char *>(devices[i].device_uid), sizeof(devices[i].device_uid));
++		found.append({ QString::fromUtf8(devices[i].device_name), QString::fromLatin1(id.toHex()) });
++	}
++	if(devices)
++		chiaki_holepunch_free_device_list(&devices);
++	if(found.isEmpty())
++	{
++		Out() << "This account has no PS5 with Remote Play switched on. On the PS5: Settings > System > Remote Play >\n"
++			<< "Enable Remote Play, and sign in on it with this account.\n";
++		return false;
++	}
++	int chosen = 0;
++	if(found.size() > 1)
++	{
++		for(int i = 0; i < found.size(); i++)
++			Out() << "  " << (i + 1) << ". " << found[i].first << "\n";
++		chosen = Ask(QStringLiteral("Which PS5"), QStringLiteral("1")).toInt() - 1;
++		if(chosen < 0 || chosen >= found.size())
++			chosen = 0;
++	}
++	config->route = QStringLiteral("psn");
++	config->nickname = found[chosen].first;
++	config->duid = found[chosen].second;
++	Out() << "Chosen: \"" << config->nickname << "\".\n" << Qt::flush;
++	return true;
++}
++
++int CommandSetup(Settings *settings)
++{
++	ServerConfig config = ServerConfig::Load();
++	Out() << "ps5-bridge setup\n================\n\n"
++		<< "How does this server reach the PS5?\n"
++		<< "  1. Direct: the home's router forwards four ports to the PS5 (works when the home has its own\n"
++		<< "     public address).\n"
++		<< "  2. PlayStation Network: sign in once, no router settings (works on many home networks, not all).\n";
++	const QString route = Ask(QStringLiteral("1 or 2"), config.route == QLatin1String("psn") ? QStringLiteral("2") : QStringLiteral("1"));
++	const bool ok = route.startsWith(QLatin1Char('2')) ? SetupPsn(settings, &config) : SetupDirect(settings, &config);
++	if(!ok)
++	{
++		Out() << "\nNot set up. Nothing was changed. Run ps5-bridge setup to try again.\n" << Qt::flush;
++		return 1;
++	}
++	const QString passcode = Ask(QStringLiteral("\nDoes that PS5 user have a four-digit login passcode? Type it, or press Enter for none"), config.passcode);
++	config.passcode = QRegularExpression(QStringLiteral("^\\d{4}$")).match(passcode).hasMatch() ? passcode : QString();
++	if(config.pin.isEmpty())
++		config.pin = RandomPin();
++	config.Save();
++	Out() << "\nSaved in " << ServerConfig::Path() << "\n"
++		<< "Restart the server for it to count:  sudo systemctl restart ps5-bridge\n"
++		<< "Then:  ps5-bridge show\n" << Qt::flush;
++	return 0;
++}
++
++int CommandShow(Settings *settings)
++{
++	const ServerConfig config = ServerConfig::Load();
++	const QString missing = config.Missing(settings);
++	// The free address (ps5-bridge-link keeps a Cloudflare quick tunnel and writes its address
++	// next to the settings; it is a new one whenever that service starts), or the fixed one
++	// from the settings.
++	QString link = config.public_url;
++	QFile link_file(QFileInfo(ServerConfig::Path()).dir().filePath(QStringLiteral("link.txt")));
++	if(link_file.open(QIODevice::ReadOnly))
++	{
++		const QString from_file = QString::fromUtf8(link_file.readLine()).trimmed();
++		if(from_file.startsWith(QLatin1String("https://")))
++			link = from_file;
++	}
++	Out() << "ps5-bridge\n==========\n";
++	if(!link.isEmpty())
++		Out() << "Link for the player:  " << link << "\n";
++	else
++		Out() << "Link for the player:  none yet (is the ps5-bridge-link service running?). Without it:\n"
++			<< "                      http://<this server's public address>:" << config.port << "\n";
++	Out() << "PIN:                  " << (config.pin.isEmpty() ? QStringLiteral("a new one at every start (see the service's log)") : config.pin) << "\n";
++	if(!link.isEmpty() && !config.pin.isEmpty())
++		Out() << "Link with the PIN in: " << link << "/#pin=" << config.pin << "\n";
++	Out() << "\nPS5:                  ";
++	if(!missing.isEmpty())
++		Out() << "not set up yet (" << missing << " is missing). Run: ps5-bridge setup\n";
++	else if(config.route == QLatin1String("psn"))
++		Out() << "\"" << config.nickname << "\" through PlayStation Network\n";
++	else
++		Out() << "\"" << config.nickname << "\" at " << config.host << "\n";
++	Out() << "Picture:              " << config.resolution << "p, " << config.fps << " fps, "
++		<< (config.bitrate ? QStringLiteral("%1 kbit/s").arg(config.bitrate) : QStringLiteral("default bitrate")) << ", "
++		<< (config.codec == QLatin1String("h264") ? "H.264" : "H.265 for browsers that play it, otherwise H.264") << "\n"
++		<< "When nobody plays:    the PS5 is let go after " << config.idle_seconds << " s"
++		<< (config.sleep_when_idle ? " and put into rest mode" : "") << "\n"
++		<< "Web port:             " << config.port << (config.udp_first ? QStringLiteral(", picture on UDP %1 to %2").arg(config.udp_first).arg(config.udp_last) : QString()) << "\n"
++		<< "Settings file:        " << ServerConfig::Path() << "\n"
++		<< "Keys and mouse:       " << KbmInput::SettingsPath() << "\n" << Qt::flush;
++	return 0;
++}
++
++/// One HTTP request to this computer, answered within a few seconds. The whole answer.
++QByteArray Http(quint16 port, const QByteArray &method, const QByteArray &path, const QByteArray &body)
++{
++	QTcpSocket socket;
++	socket.connectToHost(QStringLiteral("127.0.0.1"), port);
++	if(!socket.waitForConnected(3000))
++		return QByteArray();
++	QByteArray request = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n";
++	if(method == "POST")
++		request += "Content-Type: text/plain\r\nContent-Length: " + QByteArray::number(body.size()) + "\r\n";
++	request += "\r\n" + body;
++	socket.write(request);
++	QByteArray answer;
++	QElapsedTimer clock;
++	clock.start();
++	while(clock.elapsed() < 8000)
++	{
++		if(socket.waitForReadyRead(200))
++			answer += socket.readAll();
++		else if(socket.state() != QAbstractSocket::ConnectedState)
++			break;
++	}
++	answer += socket.readAll();
++	return answer;
++}
++
++/// ps5-bridge check: this installation, without a PS5.
++int CommandCheck(Settings *settings)
++{
++	int passed = 0, total = 0;
++	auto check = [&passed, &total](bool ok, const char *what) {
++		total++;
++		if(ok)
++			passed++;
++		std::printf("%s  %s\n", ok ? "ok  " : "FAIL", what);
++		std::fflush(stdout);
++	};
++
++	ServerConfig config;
++	config.port = 18000 + static_cast<int>(QRandomGenerator::system()->bounded(1000));
++	config.bind = QStringLiteral("127.0.0.1");
++	config.pin = QStringLiteral("864209");
++	config.route = QStringLiteral("direct");
++	config.host = QStringLiteral("127.0.0.1");
++	BridgeServer server(settings, config);
++	QString error;
++	const bool started = server.Start(&error);
++	check(started, "the web page's server starts");
++	if(!started)
++	{
++		std::printf("      %s\n", qPrintable(error));
++		std::printf("Automatic check: %d of %d passed\n", passed, total);
++		return 1;
++	}
++	const quint16 port = static_cast<quint16>(config.port);
++	// the bridge answers on its own threads
++	const QByteArray page = Http(port, "GET", "/", QByteArray());
++	check(page.startsWith("HTTP/1.1 200") && page.contains("RTCPeerConnection") && page.contains("h265"), "the player page is served");
++	const QByteArray status = Http(port, "GET", "/api/status", QByteArray());
++	check(status.contains("\"stream\":false") && status.contains("\"ondemand\":true"), "it says that the PS5 is connected on demand");
++	check(Http(port, "POST", "/api/session", "000000").startsWith("HTTP/1.1 401"), "a wrong PIN is refused");
++	const QByteArray h264 = Http(port, "POST", "/api/session", "864209");
++	check(h264.startsWith("HTTP/1.1 200") && h264.contains("H264/90000") && h264.contains("a=candidate:"), "the right PIN gets an H.264 offer");
++	const QByteArray h265 = Http(port, "POST", "/api/session", "864209\nh265 level-id=153;profile-id=1;tier-flag=0;tx-mode=SRST");
++	check(h265.startsWith("HTTP/1.1 200") && h265.contains("H265/90000"), "a browser that plays H.265 gets an H.265 offer");
++
++	// A session as the server makes it, without a screen and without a sound card. It is made
++	// and taken down again; nothing is sent to any console.
++	bool made = false;
++	try
++	{
++		StreamSessionConnectInfo info(settings, CHIAKI_TARGET_PS5_1, QStringLiteral("127.0.0.1"), QStringLiteral("check"),
++			QByteArray(CHIAKI_SESSION_AUTH_SIZE, '\0'), QByteArray(sizeof(ChiakiConnectInfo::morning), '\0'), QString(), QString(), false, false, false, false);
++		BridgeServer::PrepareConnectInfo(&info, config, true);
++		made = info.video_profile.codec == CHIAKI_CODEC_H265 && info.video_profile.width == 1280 && info.bridge_only;
++		StreamSession *session = new StreamSession(info);
++		made = made && session->GetRemoteKbm() != nullptr;
++		QCoreApplication::processEvents();
++		const QByteArray attached = Http(port, "GET", "/api/status", QByteArray());
++		made = made && attached.contains("\"stream\":true");
++		delete session;
++		QCoreApplication::processEvents();
++		made = made && Http(port, "GET", "/api/status", QByteArray()).contains("\"stream\":false");
++	}
++	catch(const Exception &e)
++	{
++		std::printf("      %s\n", e.what());
++		made = false;
++	}
++	check(made, "a PS5 session can be made here without a screen or a sound card (H.265, 720p)");
++	check(QFileInfo::exists(KbmInput::SettingsPath()), "the keyboard and mouse settings file is there");
++	server.Shutdown();
++	server.Host()->Core().Stop();
++	std::printf("Automatic check: %d of %d passed\n", passed, total);
++	return passed == total ? 0 : 1;
++}
++
++#ifndef Q_OS_WIN
++int g_signal_pipe[2] = { -1, -1 };
++void OnSignal(int)
++{
++	const char byte = 1;
++	if(g_signal_pipe[1] >= 0)
++	{
++		const ssize_t written = write(g_signal_pipe[1], &byte, 1);
++		(void)written;
++	}
++}
++#endif
++
++int CommandRun(Settings *settings)
++{
++	ServerConfig config = ServerConfig::Load();
++	if(config.pin.isEmpty() && QFileInfo::exists(ServerConfig::Path()))
++	{
++		// keep one PIN: the link with the PIN in it then stays good
++		config.pin = RandomPin();
++		config.Save();
++	}
++	BridgeServer server(settings, config);
++	QString error;
++	if(!server.Start(&error))
++	{
++		std::fprintf(stderr, "ps5-bridge could not start: %s\n", qPrintable(error));
++		return 1;
++	}
++#ifndef Q_OS_WIN
++	// systemctl stop and Ctrl-C: let the PS5 go before ending
++	QSocketNotifier *notifier = nullptr;
++	if(pipe(g_signal_pipe) == 0)
++	{
++		notifier = new QSocketNotifier(g_signal_pipe[0], QSocketNotifier::Read, &server);
++		QObject::connect(notifier, &QSocketNotifier::activated, &server, [notifier]() {
++			notifier->setEnabled(false);
++			qCInfo(chiakiServer).noquote() << "Stopping";
++			QCoreApplication::quit();
++		});
++		std::signal(SIGTERM, OnSignal);
++		std::signal(SIGINT, OnSignal);
++	}
++#endif
++	const QString pin = server.Host()->Pin();
++	QStringList lines;
++	lines << QStringLiteral("ps5-bridge is running on port %1").arg(config.port);
++	if(!config.public_url.isEmpty())
++		lines << QStringLiteral("Link for the player: %1").arg(config.public_url) << QStringLiteral("Link with the PIN in: %1/#pin=%2").arg(config.public_url, pin);
++	for(const QString &url : server.Host()->LocalUrls())
++		lines << QStringLiteral("This computer's own address: %1").arg(url);
++	lines << QStringLiteral("PIN: %1").arg(pin);
++	for(const QString &line : lines)
++		qCInfo(chiakiServer).noquote() << line;
++	const int code = QCoreApplication::exec();
++	server.Shutdown();
++	return code;
++}
++
++} // namespace
++
++int BridgeServerMain(int argc, char *argv[])
++{
++	Q_UNUSED(argc);
++	Q_UNUSED(argv);
++	const QStringList args = QCoreApplication::arguments();
++	const QString command = args.size() > 1 ? args.at(1) : QStringLiteral("help");
++	Settings settings((QString()));
++	if(command == QLatin1String("run"))
++		return CommandRun(&settings);
++	if(command == QLatin1String("setup"))
++		return CommandSetup(&settings);
++	if(command == QLatin1String("show"))
++		return CommandShow(&settings);
++	if(command == QLatin1String("check"))
++		return CommandCheck(&settings);
++	Out() << "ps5-bridge: play a PS5 in a web browser, from a server.\n\n"
++		<< "  ps5-bridge setup   how this server reaches the PS5, and pairing (once)\n"
++		<< "  ps5-bridge show    the link, the PIN and the settings\n"
++		<< "  ps5-bridge run     the server itself (the system service runs this)\n"
++		<< "  ps5-bridge check   checks this installation without a PS5\n\n"
++		<< "Settings: " << ServerConfig::Path() << "\n" << Qt::flush;
++	return command == QLatin1String("help") || command == QLatin1String("--help") || command == QLatin1String("-h") ? 0 : 2;
++}
+diff --git a/gui/src/servermain.cpp b/gui/src/servermain.cpp
+new file mode 100644
+index 0000000..8a06079
+--- /dev/null
++++ b/gui/src/servermain.cpp
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
++
++// ps5-bridge: browser play as a server (bridgeserver.h). chiaki-ng's stream session, keyboard
++// and mouse mapping and browser bridge, without its windows: built without Qt Quick and
++// libplacebo, and run without a screen or a sound card.
++
++#include "bridgeserver.h"
++
++#include "host.h"
++#include "streamsession.h"
++
++#include <chiaki/common.h>
++#include <chiaki/log.h>
++#include <chiaki/regist.h>
++
++#include <QApplication>
++
++#include <SDL.h>
++
++#include <cstdio>
++
++Q_DECLARE_METATYPE(ChiakiLogLevel)
++Q_DECLARE_METATYPE(ChiakiRegistEventType)
++
++#ifdef main
++#undef main
++#endif
++
++int main(int argc, char *argv[])
++{
++	// No screen and no sound card here. Qt draws into memory (KbmInput and the bridge host are
++	// built on its window classes but show none), and SDL gets a sound driver that plays nothing.
++	if(!qEnvironmentVariableIsSet("QT_QPA_PLATFORM"))
++		qputenv("QT_QPA_PLATFORM", "offscreen");
++	if(!qEnvironmentVariableIsSet("SDL_AUDIODRIVER"))
++		qputenv("SDL_AUDIODRIVER", "dummy");
++	if(!qEnvironmentVariableIsSet("SDL_VIDEODRIVER"))
++		qputenv("SDL_VIDEODRIVER", "dummy");
++
++	qRegisterMetaType<RegisteredHost>();
++	qRegisterMetaType<HostMAC>();
++	qRegisterMetaType<ChiakiQuitReason>();
++	qRegisterMetaType<ChiakiRegistEventType>();
++	qRegisterMetaType<ChiakiLogLevel>();
++
++	// the same names as chiaki-ng: a console paired in one is known to the other
++	QCoreApplication::setOrganizationName("Chiaki");
++	QCoreApplication::setApplicationName("Chiaki");
++	QCoreApplication::setApplicationVersion(CHIAKI_VERSION);
++
++	const ChiakiErrorCode err = chiaki_lib_init();
++	if(err != CHIAKI_ERR_SUCCESS)
++	{
++		std::fprintf(stderr, "Chiaki lib init failed: %s\n", chiaki_error_string(err));
++		return 1;
++	}
++	SDL_SetHint(SDL_HINT_APP_NAME, "ps5-bridge");
++	if(SDL_Init(SDL_INIT_AUDIO) < 0)
++	{
++		std::fprintf(stderr, "SDL init failed: %s\n", SDL_GetError());
++		return 1;
++	}
++
++	QApplication app(argc, argv);
++	const int code = BridgeServerMain(argc, argv);
++	SDL_Quit();
++	return code;
++}
+diff --git a/gui/src/streamsession.cpp b/gui/src/streamsession.cpp
+index 5e2a0db..6f8a44b 100755
+--- a/gui/src/streamsession.cpp
++++ b/gui/src/streamsession.cpp
+@@ -412,12 +412,20 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
+ 	ChiakiErrorCode err;
+ 	ChiakiCodec stream_codec = chiaki_target_is_ps5(connect_info.target) ? connect_info.video_profile.codec : CHIAKI_CODEC_H264;
+ #if CHIAKI_GUI_ENABLE_BRIDGE
+-	// Browser play passes the console's picture on as it is, and every browser can show
+-	// H.264. H.265 and HDR are not available to all of them.
+-	if(BridgeHost::Instance() && stream_codec != CHIAKI_CODEC_H264)
++	// Browser play passes the console's picture on as it is. Every browser can show H.264;
++	// H.265 only some, and HDR none this way. The bridge host knows which one is wanted
++	// (--bridge-codec, or the server's choice for the browser that is waiting).
++	if(BridgeHost *bridge_host = BridgeHost::Instance())
+ 	{
+-		CHIAKI_LOGI(GetChiakiLog(), "Browser play is on: asking the console for H.264 instead of the codec in the settings");
+-		stream_codec = CHIAKI_CODEC_H264;
++		const ChiakiCodec bridge_codec = bridge_host->CodecForStream(stream_codec);
++		if(bridge_codec != stream_codec)
++		{
++			CHIAKI_LOGI(GetChiakiLog(), "Browser play is on: asking the console for %s instead of the codec in the settings",
++				bridge_codec == CHIAKI_CODEC_H264 ? "H.264" : "H.265");
++			stream_codec = bridge_codec;
++		}
++		bridge_h265 = stream_codec != CHIAKI_CODEC_H264;
++		bridge_only = connect_info.bridge_only;
+ 	}
+ #endif
+ #if CHIAKI_LIB_ENABLE_PI_DECODER
+@@ -486,7 +494,7 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
+ 	chiaki_connect_info.host = host_str.constData();
+ 	chiaki_connect_info.video_profile = connect_info.video_profile;
+ 	if(chiaki_connect_info.ps5)
+-		chiaki_connect_info.video_profile.codec = stream_codec; // H.264 for browser play
++		chiaki_connect_info.video_profile.codec = stream_codec; // browser play may have changed it
+ 	chiaki_connect_info.video_profile_auto_downgrade = true;
+ 	chiaki_connect_info.enable_keyboard = false;
+ 	chiaki_connect_info.enable_idr_on_fec_failure = connect_info.enable_idr_on_fec_failure;
+@@ -617,8 +625,10 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
+ #if CHIAKI_GUI_ENABLE_BRIDGE
+ 	if(BridgeHost::Instance())
+ 	{
+-		// the browser gets the console's Opus packets as they are; they go on to be played here
+-		bridge_audio_inner = audio_sink;
++		// the browser gets the console's Opus packets as they are; they go on to be played
++		// here, unless nothing is played here at all (the server)
++		if(!bridge_only)
++			bridge_audio_inner = audio_sink;
+ 		audio_sink.user = this;
+ 		audio_sink.header_cb = BridgeAudioHeaderCb;
+ 		audio_sink.frame_cb = BridgeAudioFrameCb;
+@@ -649,7 +659,9 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
+ 	{
+ #endif
+ #if CHIAKI_GUI_ENABLE_BRIDGE
+-		if(BridgeHost::Instance())
++		if(BridgeHost::Instance() && bridge_only)
++			chiaki_session_set_video_sample_cb(&session, BridgeOnlyVideoSampleCb, this);
++		else if(BridgeHost::Instance())
+ 			chiaki_session_set_video_sample_cb(&session, BridgeVideoSampleCb, this);
+ 		else
+ #endif
+@@ -783,7 +795,7 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
+ #if CHIAKI_GUI_ENABLE_BRIDGE
+ 	// last: from here on the bridge may call into this session, so nothing above may fail after it
+ 	if(BridgeHost *bridge = BridgeHost::Instance())
+-		bridge->Attach(this);
++		bridge->Attach(this, bridge_h265 ? chiaki_bridge::VideoCodec::H265 : chiaki_bridge::VideoCodec::H264);
+ #endif
+ }
+ 
+@@ -2495,15 +2507,29 @@ void StreamSession::Event(ChiakiEvent *event)
+ 			emit ConnectedChanged();
+ 			break;
+ 		case CHIAKI_EVENT_QUIT:
+-			if(!connected && !holepunch_session && chiaki_quit_reason_is_error(event->quit.reason) && connect_timer.elapsed() < SESSION_RETRY_SECONDS * 1000)
++		{
++			bool retry_here = !connected && !holepunch_session && chiaki_quit_reason_is_error(event->quit.reason) && connect_timer.elapsed() < SESSION_RETRY_SECONDS * 1000;
++#if CHIAKI_GUI_ENABLE_BRIDGE
++			// The server (bridgeserver.cpp) is told at once: it wakes the console and makes a
++			// new session for every try, a few seconds apart.
++			if(bridge_only)
++				retry_here = false;
++#endif
++			if(retry_here)
+ 			{
+-				QTimer::singleShot(SESSION_RETRY_SECONDS / 3, this, &StreamSession::Start);
++				// This is chiaki's thread, which runs no Qt event loop: with older Qt (seen with
++				// 6.4) a timer made here never fires, and the session then neither tried again
++				// nor said that it had ended. It is made on the session's own thread instead.
++				QMetaObject::invokeMethod(this, [this]() {
++					QTimer::singleShot(SESSION_RETRY_SECONDS / 3, this, &StreamSession::Start);
++				}, Qt::QueuedConnection);
+ 				return;
+ 			}
+ 			connected = false;
+ 			emit ConnectedChanged();
+ 			emit SessionQuit(event->quit.reason, event->quit.reason_str ? QString::fromUtf8(event->quit.reason_str) : QString());
+ 			break;
++		}
+ 		case CHIAKI_EVENT_REGIST:
+ 			emit AutoRegistSucceeded(event->host);
+ 			break;
+@@ -2976,6 +3002,17 @@ bool StreamSession::BridgeVideoSampleCb(uint8_t *buf, size_t buf_size, int32_t f
+ 	return chiaki_ffmpeg_decoder_video_sample_cb(buf, buf_size, frames_lost, frame_recovered, self->ffmpeg_decoder);
+ }
+ 
++bool StreamSession::BridgeOnlyVideoSampleCb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user)
++{
++	// the server: nothing is decoded or shown here, the browser is the only screen
++	(void)frames_lost;
++	(void)frame_recovered;
++	(void)user;
++	if(BridgeHost *bridge = BridgeHost::Instance())
++		bridge->PushVideo(buf, buf_size);
++	return true;
++}
++
+ void StreamSession::BridgeAudioHeaderCb(ChiakiAudioHeader *header, void *user)
+ {
+ 	StreamSession *self = static_cast<StreamSession *>(user);
+diff --git a/server/CMakeLists.txt b/server/CMakeLists.txt
+new file mode 100644
+index 0000000..d4a7e3c
+--- /dev/null
++++ b/server/CMakeLists.txt
+@@ -0,0 +1,72 @@
++# ps5-bridge: browser play as a server (gui/include/bridgeserver.h).
++#
++# chiaki-ng's stream session, keyboard and mouse mapping and browser bridge without its
++# windows. It is built from the same source files as the application, but needs neither
++# Qt Quick nor libplacebo, and runs without a screen or a sound card:
++#
++#   cmake -S . -B build -DCHIAKI_ENABLE_GUI=OFF -DCHIAKI_ENABLE_SERVER=ON
++#   cmake --build build --target ps5-bridge
++
++set(CMAKE_INCLUDE_CURRENT_DIR ON)
++set(CMAKE_AUTOMOC ON)
++
++find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Concurrent Network)
++
++if(NOT CHIAKI_ENABLE_FFMPEG_DECODER)
++	message(FATAL_ERROR "ps5-bridge requires CHIAKI_ENABLE_FFMPEG_DECODER=ON (libavcodec and libavutil)")
++endif()
++
++set(GUI ${CMAKE_CURRENT_SOURCE_DIR}/../gui)
++
++add_executable(ps5-bridge
++	${GUI}/src/servermain.cpp
++	${GUI}/include/bridgeserver.h
++	${GUI}/src/bridgeserver.cpp
++	${GUI}/include/bridgehost.h
++	${GUI}/src/bridgehost.cpp
++	${GUI}/include/exception.h
++	${GUI}/include/streamsession.h
++	${GUI}/src/streamsession.cpp
++	${GUI}/include/sessionlog.h
++	${GUI}/src/sessionlog.cpp
++	${GUI}/include/settings.h
++	${GUI}/src/settings.cpp
++	${GUI}/include/host.h
++	${GUI}/src/host.cpp
++	${GUI}/include/controllermanager.h
++	${GUI}/src/controllermanager.cpp
++	${GUI}/include/psnaccountid.h
++	${GUI}/src/psnaccountid.cpp
++	${GUI}/include/psntoken.h
++	${GUI}/src/psntoken.cpp
++	${GUI}/include/jsonrequester.h
++	${GUI}/src/jsonrequester.cpp
++	${GUI}/include/kbmcore.h
++	${GUI}/src/kbmcore.cpp
++	${GUI}/include/kbminput.h
++	${GUI}/src/kbminput.cpp
++	${GUI}/include/kbmmouse.h
++	${GUI}/include/kbmsettingsdialog.h
++	${GUI}/src/kbmsettingsdialog.cpp)
++if(APPLE)
++	enable_language(OBJCXX)
++	target_sources(ps5-bridge PRIVATE
++		${GUI}/include/macMicPermission.h
++		${GUI}/src/macMicPermission.m
++		${GUI}/src/kbmmouse_mac.mm
++		${GUI}/src/bridgehost_mac.mm)
++	target_link_libraries(ps5-bridge "-framework AVFoundation" "-framework IOKit" "-framework AppKit" "-framework ApplicationServices" "-framework GameController")
++elseif(WIN32)
++	target_sources(ps5-bridge PRIVATE ${GUI}/src/kbmmouse_win.cpp)
++	target_link_libraries(ps5-bridge advapi32 user32)
++endif()
++
++target_include_directories(ps5-bridge PRIVATE ${GUI}/include)
++target_link_libraries(ps5-bridge chiaki-lib chiaki-bridge Qt::Core Qt::Gui Qt::Widgets Qt::Concurrent Qt::Network SDL2::SDL2)
++# as in the application: the same code paths as the tested ones
++target_compile_definitions(ps5-bridge PRIVATE CHIAKI_GUI_ENABLE_BRIDGE CHIAKI_BRIDGE_SERVER)
++if(CHIAKI_GUI_ENABLE_SDL_GAMECONTROLLER)
++	target_compile_definitions(ps5-bridge PRIVATE CHIAKI_GUI_ENABLE_SDL_GAMECONTROLLER)
++endif()
++
++install(TARGETS ps5-bridge RUNTIME DESTINATION bin)
