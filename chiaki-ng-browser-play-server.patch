@@ -253,7 +253,7 @@ index 97c7cac..6fa35cd 100644
  		void PushAudioHeader(unsigned channels, unsigned rate, unsigned frame_size);
  		/// One Opus packet as it came from the console.
 diff --git a/bridge/src/bridge.cpp b/bridge/src/bridge.cpp
-index fbb3f2c..1bd0df5 100644
+index fbb3f2c..d65e935 100644
 --- a/bridge/src/bridge.cpp
 +++ b/bridge/src/bridge.cpp
 @@ -3,6 +3,7 @@
@@ -292,7 +292,22 @@ index fbb3f2c..1bd0df5 100644
  bool ConstantTimeEqual(const std::string &a, const std::string &b)
  {
  	if(a.size() != b.size())
-@@ -334,7 +356,8 @@ struct Viewer
+@@ -162,6 +184,14 @@ std::once_flag g_logger_once;
+ 
+ void ForwardRtcLog(rtc::LogLevel level, std::string message)
+ {
++#ifdef __linux__
++	// A computer without IPv6 (most cloud servers) is also given IPv6 addresses to try. Sending
++	// to them fails with "network unreachable" (101) or "address family not supported" (97):
++	// expected there, and it says nothing about the connection, which runs over IPv4.
++	if(level >= rtc::LogLevel::Warning && message.find("juice:") != std::string::npos
++		&& (message.find("errno=101") != std::string::npos || message.find("errno=97") != std::string::npos))
++		return;
++#endif
+ 	std::lock_guard<std::mutex> lock(g_log_mutex);
+ 	if(g_log)
+ 		g_log(std::string(level <= rtc::LogLevel::Error ? "WebRTC error: " : "WebRTC: ") + message);
+@@ -334,7 +364,8 @@ struct Viewer
  	std::shared_ptr<rtc::DataChannel> control; // ordered, reliable
  	std::shared_ptr<rtc::DataChannel> movement; // unordered, never resent
  
@@ -302,7 +317,7 @@ index fbb3f2c..1bd0df5 100644
  
  	std::atomic<bool> answered { false };
  	std::atomic<bool> video_open { false };
-@@ -378,8 +401,11 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+@@ -378,8 +409,11 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
  	std::shared_ptr<Viewer> viewer;
  
  	std::mutex stream_mutex;
@@ -316,7 +331,7 @@ index fbb3f2c..1bd0df5 100644
  	unsigned audio_rate = 48000;
  	unsigned audio_frame_size = 480;
  	std::atomic<bool> stream { false };
-@@ -557,7 +583,8 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+@@ -557,7 +591,8 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
  		return false;
  	}
  
@@ -326,7 +341,7 @@ index fbb3f2c..1bd0df5 100644
  	void CloseViewer(const std::shared_ptr<Viewer> &v, const char *why, const char *code = "closed")
  	{
  		if(!v || v->gone.exchange(true))
-@@ -584,9 +611,10 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+@@ -584,9 +619,10 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
  		}
  	}
  
@@ -338,7 +353,7 @@ index fbb3f2c..1bd0df5 100644
  		v->id = RandomHex(16);
  		v->last_message_ms = NowMs();
  
-@@ -628,28 +656,62 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+@@ -628,28 +664,62 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
  		std::weak_ptr<Impl> weak_self = shared_from_this();
  		std::weak_ptr<Viewer> weak_v = v;
  
@@ -416,7 +431,7 @@ index fbb3f2c..1bd0df5 100644
  		}
  		video_desc.addExtMap(rtc::Description::Entry::ExtMap(PLAYOUT_DELAY_EXT_ID, PLAYOUT_DELAY_URI));
  		const uint32_t video_ssrc = VIDEO_SSRC_BASE | (RandomU32() & 0xffffff);
-@@ -659,9 +721,12 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+@@ -659,9 +729,12 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
  		v->video = v->pc->addTrack(video_desc);
  
  		v->video_config = std::make_shared<rtc::RtpPacketizationConfig>(
@@ -432,7 +447,7 @@ index fbb3f2c..1bd0df5 100644
  		video_packetizer->addToChain(std::make_shared<rtc::RtcpSrReporter>(v->video_config));
  		video_packetizer->addToChain(std::make_shared<rtc::PliHandler>([weak_self, weak_v]() {
  			auto self = weak_self.lock();
-@@ -736,8 +801,16 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+@@ -736,8 +809,16 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
  		v->control->onOpen([weak_self, weak_v]() {
  			auto self = weak_self.lock();
  			auto vv = weak_v.lock();
@@ -451,7 +466,7 @@ index fbb3f2c..1bd0df5 100644
  		});
  		v->control->onClosed([weak_self, weak_v]() {
  			auto self = weak_self.lock();
-@@ -834,21 +907,25 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+@@ -834,21 +915,25 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
  
  	bool ApplyAnswer(const std::shared_ptr<Viewer> &v, const std::string &sdp, std::string *error)
  	{
@@ -480,7 +495,7 @@ index fbb3f2c..1bd0df5 100644
  		{
  			if(answered_pts.count(offered.first))
  			{
-@@ -859,7 +936,9 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+@@ -859,7 +944,9 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
  		}
  		if(chosen < 0)
  		{
@@ -491,7 +506,7 @@ index fbb3f2c..1bd0df5 100644
  			return false;
  		}
  		try
-@@ -881,7 +960,16 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+@@ -881,7 +968,16 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
  				v->video_config->playoutDelayMin = 0;
  				v->video_config->playoutDelayMax = 0;
  			}
@@ -509,7 +524,7 @@ index fbb3f2c..1bd0df5 100644
  		}
  		v->last_message_ms = NowMs();
  		v->answered = true;
-@@ -927,8 +1015,15 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+@@ -927,8 +1023,15 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
  			if(!self)
  				return;
  			const auto v = self->CurrentViewer();
@@ -526,7 +541,7 @@ index fbb3f2c..1bd0df5 100644
  			res.set_content(body, "application/json");
  		});
  
-@@ -992,7 +1087,33 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+@@ -992,7 +1095,33 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
  
  	void HandleSession(const httplib::Request &req, httplib::Response &res)
  	{
@@ -561,7 +576,7 @@ index fbb3f2c..1bd0df5 100644
  		{
  			std::lock_guard<std::mutex> lock(pin_mutex);
  			const int64_t now = NowMs();
-@@ -1019,8 +1140,34 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+@@ -1019,8 +1148,34 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
  			wrong_pins = 0;
  		}
  
@@ -597,7 +612,7 @@ index fbb3f2c..1bd0df5 100644
  		if(!v)
  		{
  			res.status = 500;
-@@ -1050,30 +1197,101 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+@@ -1050,30 +1205,101 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
  		}
  		ice += "]";
  		res.set_content("{\"id\":\"" + v->id + "\",\"sdp\":\"" + JsonEscape(offer) + "\",\"iceServers\":" + ice
@@ -635,7 +650,9 @@ index fbb3f2c..1bd0df5 100644
 +		// what this sample holds, read as the stream's codec
 +		bool slice, key, sets;
 +		if(codec == VideoCodec::H265)
-+		{
+ 		{
+-			// chiaki hands over SPS and PPS on their own when the stream (re)starts
+-			if(s.sps && s.pps)
 +			const h265::Summary s = h265::Summarise(data, size);
 +			slice = s.slice;
 +			key = s.irap;
@@ -656,7 +673,8 @@ index fbb3f2c..1bd0df5 100644
 +			const bool is_h265 = h265::Summarise(data, size).vps;
 +			const bool is_h264 = !is_h265 && h264::Summarise(data, size).sps;
 +			if((is_h265 && codec != VideoCodec::H265) || (is_h264 && codec != VideoCodec::H264))
-+			{
+ 			{
+-				std::string profile = h264::ProfileLevelId(data, size);
 +				codec = is_h265 ? VideoCodec::H265 : VideoCodec::H264;
 +				{
 +					std::lock_guard<std::mutex> lock(stream_mutex);
@@ -669,13 +687,10 @@ index fbb3f2c..1bd0df5 100644
 +			}
 +		}
 +		if(!slice)
- 		{
--			// chiaki hands over SPS and PPS on their own when the stream (re)starts
--			if(s.sps && s.pps)
++		{
 +			// chiaki hands over the parameter sets on their own when the stream (re)starts
 +			if(sets)
- 			{
--				std::string profile = h264::ProfileLevelId(data, size);
++			{
 +				std::string text;
  				{
  					std::lock_guard<std::mutex> lock(stream_mutex);
@@ -709,7 +724,7 @@ index fbb3f2c..1bd0df5 100644
  				}
  			}
  			return;
-@@ -1081,14 +1299,21 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+@@ -1081,14 +1307,21 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
  		auto v = CurrentViewer();
  		if(!v || !v->video_open.load() || !v->answered.load())
  			return;
@@ -733,7 +748,7 @@ index fbb3f2c..1bd0df5 100644
  		{
  			std::lock_guard<std::mutex> lock(stream_mutex);
  			frame.reserve(video_header.size() + size);
-@@ -1099,7 +1324,7 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+@@ -1099,7 +1332,7 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
  		frame.resize(header_bytes + size);
  		std::memcpy(frame.data() + header_bytes, data, size);
  		rtc::FrameInfo info(VideoTimestamp());
@@ -742,7 +757,7 @@ index fbb3f2c..1bd0df5 100644
  		try
  		{
  			std::lock_guard<std::mutex> lock(v->media_mutex);
-@@ -1110,7 +1335,7 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+@@ -1110,7 +1343,7 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
  			Log(std::string("Sending video failed: ") + e.what());
  			return;
  		}
@@ -751,7 +766,7 @@ index fbb3f2c..1bd0df5 100644
  		{
  			v->need_keyframe = false;
  			keyframes++;
-@@ -1258,26 +1483,34 @@ std::vector<std::string> Bridge::LocalUrls() const
+@@ -1258,26 +1491,34 @@ std::vector<std::string> Bridge::LocalUrls() const
  	return urls;
  }
  
@@ -788,7 +803,7 @@ index fbb3f2c..1bd0df5 100644
  	}
  	else if(!attached && was)
  	{
-@@ -1314,6 +1547,22 @@ void Bridge::PushAudioPacket(const uint8_t *data, size_t size)
+@@ -1314,6 +1555,22 @@ void Bridge::PushAudioPacket(const uint8_t *data, size_t size)
  	d->SendAudio(data, size);
  }
  
@@ -811,7 +826,7 @@ index fbb3f2c..1bd0df5 100644
  void Bridge::DisconnectViewer()
  {
  	if(auto v = d->CurrentViewer())
-@@ -1325,6 +1574,11 @@ Stats Bridge::GetStats() const
+@@ -1325,6 +1582,11 @@ Stats Bridge::GetStats() const
  	Stats s;
  	s.running = d->running.load();
  	s.stream = d->stream.load();
