@@ -8,7 +8,7 @@
 #
 #   bash -c "$(curl -fsSL https://raw.githubusercontent.com/Tanish047/chiaki-ng/bridge/build-on-this-server.sh)"
 #
-# It takes about 10 to 25 minutes and about 3 GB of disk while it builds. It uses sudo to
+# It takes about 5 to 15 minutes and about 3 GB of disk while it builds. It uses sudo to
 # install Ubuntu's packages and the two services. Made for Ubuntu 24.04 on an Arm (aarch64)
 # or Intel/AMD (x86_64) computer. Running it again builds the newest version and keeps the
 # settings, the PIN and the pairing with the PS5.
@@ -21,7 +21,7 @@ set -euo pipefail
 REPO="${CHIAKI_BUILD_REPO:-https://github.com/Tanish047/chiaki-ng.git}"
 BRANCH="${CHIAKI_BUILD_BRANCH:-bridge}"
 PATCH_SHA="2800d795eaf41be75bef2021445aaa070ee8625483609380960386126bb4e471"
-SERVER_PATCH_SHA="f1186dc7824b655bb7fe21fde980ee007bddf3c3c8c6d089adb99db24e41d1a3"
+SERVER_PATCH_SHA="37b935add87c743fdc3c7eb9701d47151240f86705321f37095e5e87f443ee6c"
 WORK="$HOME/ps5-bridge-build"
 LOG="$WORK/build.log"
 CI_MODE="${CHIAKI_BUILD_CI:-0}" # 1: a test run on a build machine, nobody at the keyboard
@@ -56,7 +56,7 @@ if [ -r /etc/os-release ]; then
 	. /etc/os-release
 	OS_NAME="${PRETTY_NAME:-Linux}"; OS_ID="${ID:-}"; OS_VERSION="${VERSION_ID:-}"
 fi
-say "Building ps5-bridge on $OS_NAME ($ARCH), started $(date '+%H:%M'). This takes about 10 to 25 minutes."
+say "Building ps5-bridge on $OS_NAME ($ARCH), started $(date '+%H:%M'). This takes about 5 to 15 minutes."
 if [ "$OS_ID" = "ubuntu" ]; then
 	case "$OS_VERSION" in
 		24.04) ;;
@@ -244,20 +244,31 @@ for _ in $(seq 1 60); do
 	curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$PORT/api/status" && break
 	sleep 2
 done
-SHOWN=""
-cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:$PORT" 2>&1 | while IFS= read -r line; do
-	URL="$(printf '%s' "$line" | grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' | grep -v '^https://api\.' | head -n 1)"
-	if [ -n "$URL" ] && [ -z "$SHOWN" ]; then
-		SHOWN=1
-		printf '%s\n' "$URL" > "$STATE"
-		echo "Link for the player: $URL"
-	elif printf '%s' "$line" | grep -qE ' ERR |error|failed'; then
-		echo "$line"
-	fi
+# When an address ends, a new one is asked for 15 seconds later. When Cloudflare gives none (it
+# limits how many it hands out), the waits double each time, up to five minutes.
+WAIT=15
+while :; do
+	STARTED="$(date +%s)"
+	SHOWN=""
+	cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:$PORT" 2>&1 | while IFS= read -r line; do
+		URL="$(printf '%s' "$line" | grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' | grep -v '^https://api\.' | head -n 1)"
+		if [ -n "$URL" ] && [ -z "$SHOWN" ]; then
+			SHOWN=1
+			printf '%s\n' "$URL" > "$STATE"
+			echo "Link for the player: $URL"
+		elif printf '%s' "$line" | grep -q 'status 429'; then
+			echo "Cloudflare gives out no free address right now (too many were asked for from this network)."
+		elif printf '%s' "$line" | grep -qE ' ERR | FTL |provisioning failed'; then
+			echo "$line"
+		fi
+	done
+	: > "$STATE"
+	if [ $(( $(date +%s) - STARTED )) -ge 300 ]; then WAIT=15; fi
+	echo "The address has ended. Asking for a new one in $WAIT seconds."
+	sleep "$WAIT"
+	WAIT=$(( WAIT * 2 ))
+	if [ "$WAIT" -gt 300 ]; then WAIT=300; fi
 done
-: > "$STATE"
-echo "The address has ended."
-exit 1
 EOF
 $SUDO chmod 0755 /usr/local/bin/ps5-bridge-link
 
