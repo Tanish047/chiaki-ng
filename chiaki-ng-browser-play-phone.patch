@@ -1,0 +1,1342 @@
+diff --git a/BROWSER_PLAY.md b/BROWSER_PLAY.md
+index 5b083d0..e2c12b8 100644
+--- a/BROWSER_PLAY.md
++++ b/BROWSER_PLAY.md
+@@ -93,6 +93,41 @@ Safety: when the browser window loses focus, the page is hidden, the mouse is gi
+ the connection drops or the browser stops answering for 1.5 seconds, every key and button is
+ let go on the PS5.
+ 
++## Playing on a phone or tablet
++
++Open the same link on the phone, type the PIN and tap **Connect**. A touch screen gets the
++PlayStation controller drawn over the picture, see-through, and no keyboard or mouse is
++needed:
++
++- **Left thumb: move.** A stick appears where the thumb lands on the left side of the screen.
++- **Right thumb: look around.** Swipe anywhere on the right side; the camera turns as fast as
++  the finger moves and stops when it stops.
++- **Buttons:** Cross, Circle, Square, Triangle, L1, R1, L2, R2, L3, R3, the four directions,
++  Create, Options, PS and the touchpad's click (**Pad**). Several can be held at once, while
++  the thumbs move and look.
++- **Fire and aim with one finger:** slide the finger that holds R2, L2, R1 or one of the four
++  shape buttons, and the camera follows it.
++- **Keep L2 held:** tap L2 twice quickly and it stays held (for aiming); one more tap lets go.
++- **☰** opens the bar with Full screen, Sound, Disconnect and **Controls**. Controls sets
++  how fast a swipe turns the camera, the size of the buttons and how clearly they show, and
++  can swap swiping for a second stick. The phone remembers these.
++- Held sideways, the controller lies over the picture. Held upright, the picture is on top
++  and the controller below it.
++- **A real controller** connected to the phone or computer (Bluetooth or USB) works too, with
++  or without the buttons on the screen, when the browser knows its layout.
++
++Everything is let go when the phone locks, another app comes to the front, the page is left
++or the connection drops.
++
++Android: Chrome. **Full screen** in the bar also turns the picture sideways. iPhone and iPad:
++Safari (every browser there is Safari inside). An iPhone has no full screen for web pages:
++tap Share, then **Add to Home Screen**, and open the game from that icon. On the same Wi-Fi
++the phone opens the `http://` address from the browser play window; from another network it
++opens the free link, as a computer does.
++
++Not on the screen yet: the touchpad's swipes (its click is there), triggers pressed half way
++(L2 and R2 go all the way), tilting the phone to aim, and moving buttons to other places.
++
+ ## Which browser
+ 
+ | | Chrome, Edge | Safari | Firefox |
+@@ -172,12 +207,14 @@ Mac's upload can carry with room to spare (10 to 15 Mbit/s is a good start).
+ - Typing text into the console's on-screen keyboard from the browser: use the controller keys
+   on the on-screen keyboard (`console_typing` is not used during browser play).
+ - A microphone from the browser; one browser at a time.
++- On a phone: see the end of "Playing on a phone or tablet".
+ - Windows: browser play is built and tested on the Mac first.
+ 
+ ## Tests
+ 
+ `bridge/test` has the checks this was built with: `bridge_selftest` (no browser), and
+ `browser_test.js` and `host_test.js`, which play in a real Chrome against stand-ins for the
+-console; `host_test.js` also reads the recording of its sessions. `bridge_demo` is the bridge alone; `bridge_host_demo` adds chiaki-ng's own
++console; `host_test.js` also reads the recording of its sessions. `touch_test.js` plays in a
++Chrome set up as a phone, with several fingers at once. `bridge_demo` is the bridge alone; `bridge_host_demo` adds chiaki-ng's own
+ `BridgeHost` and `KbmInput`. The workflow `build-browser-play-macos.yml` runs them on a Mac
+ before it builds the app.
+diff --git a/bridge/include/chiaki-bridge/bridge.h b/bridge/include/chiaki-bridge/bridge.h
+index 2c57deb..e4f1274 100644
+--- a/bridge/include/chiaki-bridge/bridge.h
++++ b/bridge/include/chiaki-bridge/bridge.h
+@@ -70,7 +70,29 @@ enum class InputKind
+ 	MouseButton, // name: "mouse_left", "mouse_right", "mouse_middle", "mouse_x1", "mouse_x2"
+ 	MouseMove,   // dx, dy: mouse counts, right and down positive
+ 	Wheel,       // notches: + up, - down
+-	ReleaseAll   // let go of every key and button
++	ReleaseAll,  // let go of every key and button, and of the controller below
++	Pad          // pad_...: a whole controller as it is now (a phone's on-screen controls, or a real controller in the browser)
++};
++
++/// The bits of InputEvent::pad_buttons. They are in the order of chiaki's ChiakiControllerButton.
++enum PadButton : uint32_t
++{
++	PAD_CROSS = 1u << 0,
++	PAD_CIRCLE = 1u << 1,
++	PAD_SQUARE = 1u << 2,
++	PAD_TRIANGLE = 1u << 3,
++	PAD_LEFT = 1u << 4,
++	PAD_RIGHT = 1u << 5,
++	PAD_UP = 1u << 6,
++	PAD_DOWN = 1u << 7,
++	PAD_L1 = 1u << 8,
++	PAD_R1 = 1u << 9,
++	PAD_L3 = 1u << 10,
++	PAD_R3 = 1u << 11,
++	PAD_OPTIONS = 1u << 12,
++	PAD_CREATE = 1u << 13,
++	PAD_TOUCHPAD = 1u << 14,
++	PAD_PS = 1u << 15
+ };
+ 
+ struct InputEvent
+@@ -81,6 +103,12 @@ struct InputEvent
+ 	double dx = 0.0;
+ 	double dy = 0.0;
+ 	int notches = 0;
++	// Pad: buttons held (PadButton bits), sticks -32768..32767 (right and down positive),
++	// triggers 0..255. pad_seq counts up; the bridge hands on only a state newer than the last.
++	uint32_t pad_seq = 0;
++	uint32_t pad_buttons = 0;
++	int pad_lx = 0, pad_ly = 0, pad_rx = 0, pad_ry = 0;
++	int pad_l2 = 0, pad_r2 = 0;
+ };
+ 
+ struct Callbacks
+diff --git a/bridge/src/bridge.cpp b/bridge/src/bridge.cpp
+index e4e6686..1e26d8e 100644
+--- a/bridge/src/bridge.cpp
++++ b/bridge/src/bridge.cpp
+@@ -349,6 +349,10 @@ struct Viewer
+ 
+ 	std::mutex held_mutex;
+ 	std::set<std::string> held; // keys and buttons the browser holds down
++	// the browser's controller (InputKind::Pad), also under held_mutex
++	bool pad_seen = false;   // a state has come in this session
++	uint32_t pad_seq = 0;    // its number: only a newer one is taken
++	bool pad_active = false; // something on it is held or pushed
+ 
+ 	std::mutex gather_mutex;
+ 	std::condition_variable gather_cv;
+@@ -484,8 +488,9 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+ 		bool had = false;
+ 		{
+ 			std::lock_guard<std::mutex> lock(v->held_mutex);
+-			had = !v->held.empty();
++			had = !v->held.empty() || v->pad_active;
+ 			v->held.clear();
++			v->pad_active = false;
+ 		}
+ 		if(had)
+ 		{
+@@ -556,6 +561,21 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl>
+ 			{
+ 				std::lock_guard<std::mutex> lock(v->held_mutex);
+ 				v->held.clear();
++				v->pad_active = false;
++				break;
++			}
++			case InputKind::Pad:
++			{
++				// The page sends a state on the fast channel and, when buttons change, on the
++				// reliable one too, and repeats it while something is held. The newest one
++				// counts; one that was overtaken on the way, or came twice, is dropped.
++				std::lock_guard<std::mutex> lock(v->held_mutex);
++				if(v->pad_seen && event.pad_seq <= v->pad_seq)
++					return;
++				v->pad_seen = true;
++				v->pad_seq = event.pad_seq;
++				v->pad_active = event.pad_buttons || event.pad_lx || event.pad_ly || event.pad_rx || event.pad_ry
++					|| event.pad_l2 || event.pad_r2;
+ 				break;
+ 			}
+ 			default:
+diff --git a/bridge/src/input.cpp b/bridge/src/input.cpp
+index f01e750..cc286f0 100644
+--- a/bridge/src/input.cpp
++++ b/bridge/src/input.cpp
+@@ -181,6 +181,42 @@ bool ParseReport(const std::string &message, std::vector<std::pair<std::string,
+ 	return true;
+ }
+ 
++namespace
++{
++/// "g <seq> <buttons> <lx> <ly> <rx> <ry> <l2> <r2>": eight whole numbers, one space between each.
++bool ParsePad(const std::string &message, InputEvent *event)
++{
++	static const long lowest[8] = { 0, 0, -32768, -32768, -32768, -32768, 0, 0 };
++	static const long highest[8] = { 2147483647L, 65535, 32767, 32767, 32767, 32767, 255, 255 };
++	long v[8];
++	size_t pos = 2;
++	for(int i = 0; i < 8; i++)
++	{
++		if(pos >= message.size())
++			return false;
++		size_t end = message.find(' ', pos);
++		if(end == std::string::npos)
++			end = message.size();
++		if(!ParseInt(message.substr(pos, end - pos), lowest[i], highest[i], &v[i]))
++			return false;
++		if(i == 7 && end != message.size())
++			return false; // something after the last number
++		pos = end + 1;
++	}
++	*event = InputEvent();
++	event->kind = InputKind::Pad;
++	event->pad_seq = static_cast<uint32_t>(v[0]);
++	event->pad_buttons = static_cast<uint32_t>(v[1]);
++	event->pad_lx = static_cast<int>(v[2]);
++	event->pad_ly = static_cast<int>(v[3]);
++	event->pad_rx = static_cast<int>(v[4]);
++	event->pad_ry = static_cast<int>(v[5]);
++	event->pad_l2 = static_cast<int>(v[6]);
++	event->pad_r2 = static_cast<int>(v[7]);
++	return true;
++}
++}
++
+ bool ParseMessage(const std::string &message, MessageKind *kind, InputEvent *event, std::string *token)
+ {
+ 	if(message.empty() || message.size() > MAX_MESSAGE)
+@@ -188,6 +224,13 @@ bool ParseMessage(const std::string &message, MessageKind *kind, InputEvent *eve
+ 	for(char c : message)
+ 		if(c < 0x20 || c > 0x7e)
+ 			return false; // printable ASCII only
++	if(message.size() > 2 && message[0] == 'g' && message[1] == ' ')
++	{
++		if(!ParsePad(message, event))
++			return false;
++		*kind = MessageKind::Input;
++		return true;
++	}
+ 	std::string w[3];
+ 	int n = 0;
+ 	if(!SplitWords(message, w, &n))
+diff --git a/bridge/src/input.h b/bridge/src/input.h
+index 62663b5..627f93a 100644
+--- a/bridge/src/input.h
++++ b/bridge/src/input.h
+@@ -14,6 +14,10 @@
+ //   h            heartbeat (nothing else changed)
+ //   p <token>    ping; answered with "q <token>"
+ //   t <name>=<number> ...   the page's own measurements, once a second (ParseReport)
++//   g <seq> <buttons> <lx> <ly> <rx> <ry> <l2> <r2>
++//                a whole controller as it is now (on-screen controls on a phone, or a real
++//                controller): seq counts up from 1, buttons is a sum of PadButton bits,
++//                sticks -32768..32767, triggers 0..255. Sent on either channel; the newest wins.
+ 
+ #ifndef CHIAKI_BRIDGE_INPUT_H
+ #define CHIAKI_BRIDGE_INPUT_H
+diff --git a/bridge/test/bridge_demo.cpp b/bridge/test/bridge_demo.cpp
+index 96e901e..b2405c3 100644
+--- a/bridge/test/bridge_demo.cpp
++++ b/bridge/test/bridge_demo.cpp
+@@ -234,8 +234,17 @@ int main(int argc, char **argv)
+ 			case InputKind::ReleaseAll:
+ 				mapper.ReleaseAll();
+ 				Out("{\"event\":\"release_all\"}");
++				Out("{\"pad\":1,\"seq\":0,\"buttons\":0,\"lx\":0,\"ly\":0,\"rx\":0,\"ry\":0,\"l2\":0,\"r2\":0,\"released\":true}");
+ 				step(false);
+ 				break;
++			case InputKind::Pad:
++			{
++				char line[200];
++				std::snprintf(line, sizeof(line), "{\"pad\":1,\"seq\":%u,\"buttons\":%u,\"lx\":%d,\"ly\":%d,\"rx\":%d,\"ry\":%d,\"l2\":%d,\"r2\":%d}",
++					e.pad_seq, e.pad_buttons, e.pad_lx, e.pad_ly, e.pad_rx, e.pad_ry, e.pad_l2, e.pad_r2);
++				Out(line);
++				break;
++			}
+ 		}
+ 	};
+ 	cb.viewer = [&](bool playing, const std::string &who) {
+diff --git a/bridge/test/bridge_selftest.cpp b/bridge/test/bridge_selftest.cpp
+index 1521dca..738dcdc 100644
+--- a/bridge/test/bridge_selftest.cpp
++++ b/bridge/test/bridge_selftest.cpp
+@@ -185,6 +185,28 @@ static void TestInput()
+ 	}
+ 	CHECK(!ParseMessage(std::string(MAX_MESSAGE + 1, 'h'), &kind, &e, &token));
+ 
++	// a whole controller, from a phone's on-screen controls or a real controller in the browser
++	CHECK(ParseMessage("g 7 4097 -32768 32767 0 -5 255 0", &kind, &e, &token) && kind == MessageKind::Input && e.kind == InputKind::Pad
++		&& e.pad_seq == 7 && e.pad_buttons == (PAD_CROSS | PAD_OPTIONS) && e.pad_lx == -32768 && e.pad_ly == 32767 && e.pad_rx == 0
++		&& e.pad_ry == -5 && e.pad_l2 == 255 && e.pad_r2 == 0);
++	CHECK(ParseMessage("g 2147483647 65535 0 0 0 0 0 255", &kind, &e, &token) && e.kind == InputKind::Pad && e.pad_seq == 2147483647u
++		&& e.pad_buttons == 65535u && e.pad_l2 == 0 && e.pad_r2 == 255);
++	CHECK(ParseMessage("g 0 0 0 0 0 0 0 0", &kind, &e, &token) && e.kind == InputKind::Pad && e.pad_buttons == 0 && e.name.empty());
++	const char *bad_pads[] = { "g", "g ", "g 1", "g 1 0 0 0 0 0 0", "g 1 0 0 0 0 0 0 0 0", "g 1 0 0 0 0 0 0 0 ", "g  1 0 0 0 0 0 0 0",
++		"g 1  0 0 0 0 0 0 0", "g -1 0 0 0 0 0 0 0", "g 2147483648 0 0 0 0 0 0 0", "g 1 65536 0 0 0 0 0 0", "g 1 -1 0 0 0 0 0 0",
++		"g 1 0 32768 0 0 0 0 0", "g 1 0 0 -32769 0 0 0 0", "g 1 0 0 0 40000 0 0 0", "g 1 0 0 0 0 -40000 0 0", "g 1 0 0 0 0 0 256 0",
++		"g 1 0 0 0 0 0 0 256", "g 1 0 0 0 0 0 0 -1", "g 1 0 0.5 0 0 0 0 0", "g 1 0 a 0 0 0 0 0", "g 1 0 0 0 0 0 0 0x", "g 1 0 0 0 0 0 0 1e2",
++		"G 1 0 0 0 0 0 0 0", "g\t1 0 0 0 0 0 0 0", "gg 1 0 0 0 0 0 0 0", "g 1,0,0,0,0,0,0,0" };
++	for(const char *m : bad_pads)
++	{
++		const bool ok = ParseMessage(m, &kind, &e, &token);
++		if(ok)
++			std::printf("FAIL accepted bad controller message '%s'\n", m);
++		g_checks++;
++		if(ok)
++			g_failed++;
++	}
++
+ 	// the page's report of its own measurements
+ 	std::vector<std::pair<std::string, double>> values;
+ 	CHECK(ParseReport("t fps=60 buf=12.5 lost=-2 hw=1", &values) && values.size() == 4
+diff --git a/bridge/test/browser_test.js b/bridge/test/browser_test.js
+index 9fc4e18..18f7b33 100644
+--- a/bridge/test/browser_test.js
++++ b/bridge/test/browser_test.js
+@@ -272,6 +272,11 @@ const BTN_CROSS = 1, BTN_SQUARE = 4;
+ 	// the wrong-PIN check above makes the browser log one 401 on purpose
+ 	const realErrors = consoleErrors.filter((e) => !/status of 401/.test(e));
+ 	check(realErrors.length === 0, 'no errors in the page', realErrors.slice(0, 3).join(' | '));
++	// the controller messages are for touch screens and real controllers (touch_test.js)
++	const padLines = lines.filter((l) => l.pad && !l.released && (l.buttons || l.lx || l.ly || l.rx || l.ry || l.l2 || l.r2));
++	check(padLines.length === 0, 'a keyboard and mouse never send controller messages', padLines.length + ' sent');
++	check(await page.evaluate(() => !document.body.classList.contains('touch') && getComputedStyle(document.getElementById('pad')).display === 'none').catch(() => true),
++		'and no controller is drawn over the picture on a computer');
+ 	await browser.close();
+ 	demo.stdin.write('stop\n');
+ 	await waitFor(() => events.find((e) => e.event === 'stopped'), 5000);
+diff --git a/bridge/test/host/host_demo.cpp b/bridge/test/host/host_demo.cpp
+index 3ed9dc5..5f920d4 100644
+--- a/bridge/test/host/host_demo.cpp
++++ b/bridge/test/host/host_demo.cpp
+@@ -105,6 +105,14 @@ StreamSession::~StreamSession()
+ 		bridge->Detach(this);
+ }
+ 
++void StreamSession::BridgeSetPad(quint32 buttons, int left_x, int left_y, int right_x, int right_y, int l2, int r2)
++{
++	char line[200];
++	std::snprintf(line, sizeof(line), "{\"pad\":1,\"buttons\":%u,\"lx\":%d,\"ly\":%d,\"rx\":%d,\"ry\":%d,\"l2\":%d,\"r2\":%d}",
++		buttons, left_x, left_y, right_x, right_y, l2, r2);
++	Out(line);
++}
++
+ BridgeLinkSample StreamSession::BridgeTakeLinkSample()
+ {
+ 	BridgeLinkSample s;
+diff --git a/bridge/test/host/streamsession.h b/bridge/test/host/streamsession.h
+index 811f058..c660c54 100644
+--- a/bridge/test/host/streamsession.h
++++ b/bridge/test/host/streamsession.h
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
+ 
+-// Test stand-in for gui/include/streamsession.h, used only by bridge_host_demo: the three
++// Test stand-in for gui/include/streamsession.h, used only by bridge_host_demo: the four
+ // things BridgeHost needs from a stream session, without a console behind them.
+ 
+ #ifndef CHIAKI_STREAMSESSION_H
+@@ -26,6 +26,8 @@ class StreamSession : public QObject
+ 		void BridgeRequestKeyframe();
+ 		/// For the session's recording: a link to the "console" with the same values every second.
+ 		BridgeLinkSample BridgeTakeLinkSample();
++		/// The browser's controller, as chiaki-ng's session takes it: printed for the tests.
++		void BridgeSetPad(quint32 buttons, int left_x, int left_y, int right_x, int right_y, int l2, int r2);
+ 
+ 		std::atomic<bool> keyframe_wanted { false };
+ 		std::atomic<int> keyframe_requests { 0 };
+diff --git a/bridge/test/touch_test.js b/bridge/test/touch_test.js
+new file mode 100644
+index 0000000..277ec67
+--- /dev/null
++++ b/bridge/test/touch_test.js
+@@ -0,0 +1,314 @@
++// Plays the bridge in a real Chrome set up as a phone, and checks the controller on the screen:
++// the stick that moves, swiping to look around, buttons held with several fingers at once,
++// the safety releases, a real controller, and that the buttons fit on small and tall screens.
++//
++//   node touch_test.js <bridge_demo or bridge_host_demo> <file.h264> <chrome>
++//
++// Every check prints PASS or FAIL; the exit code is the number of failures.
++
++'use strict';
++const { spawn } = require('child_process');
++const fs = require('fs');
++const os = require('os');
++const path = require('path');
++const readline = require('readline');
++const puppeteer = require('puppeteer-core');
++
++const [demoPath, h264Path, chromePath] = process.argv.slice(2);
++const PORT = 18095, PIN = '864202';
++const URL = `http://127.0.0.1:${PORT}/`;
++const BTN = { CROSS: 1, CIRCLE: 2, SQUARE: 4, TRIANGLE: 8, LEFT: 16, RIGHT: 32, UP: 64, DOWN: 128, L1: 256, R1: 512, L3: 1024, R3: 2048, OPTIONS: 4096, CREATE: 8192, TOUCHPAD: 16384, PS: 32768 };
++
++let failures = 0, passes = 0;
++function check(ok, what, detail) {
++	if (ok) { passes++; console.log('PASS ' + what + (detail ? ' (' + detail + ')' : '')); }
++	else { failures++; console.log('FAIL ' + what + (detail ? ' (' + detail + ')' : '')); }
++}
++const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
++
++const recordDir = fs.mkdtempSync(path.join(os.tmpdir(), 'browser-play-recordings-'));
++const demo = spawn(demoPath, ['--h264', h264Path, '--port', String(PORT), '--pin', PIN],
++	{ stdio: ['pipe', 'pipe', 'pipe'], env: Object.assign({}, process.env, { QT_QPA_PLATFORM: 'offscreen', CHIAKI_BRIDGE_RECORD_DIR: recordDir }) });
++const pads = [], events = [];
++readline.createInterface({ input: demo.stdout }).on('line', (line) => {
++	let j; try { j = JSON.parse(line); } catch (e) { return; }
++	j._at = Date.now();
++	if (j.pad) pads.push(j);
++	else if (j.event) events.push(j);
++});
++let stderr = '';
++demo.stderr.on('data', (d) => { stderr += d.toString(); });
++
++async function waitFor(pred, ms, step = 15) {
++	const end = Date.now() + ms;
++	while (Date.now() < end) {
++		const v = await pred();
++		if (v) return v;
++		await sleep(step);
++	}
++	return pred();
++}
++// the controller as the console's side has it now
++const now = () => pads.length ? pads[pads.length - 1] : { buttons: 0, lx: 0, ly: 0, rx: 0, ry: 0, l2: 0, r2: 0 };
++const idle = (p) => !p.buttons && !p.lx && !p.ly && !p.rx && !p.ry && !p.l2 && !p.r2;
++const show = (p) => 'buttons ' + p.buttons + ' L ' + p.lx + ',' + p.ly + ' R ' + p.rx + ',' + p.ry + ' L2 ' + p.l2 + ' R2 ' + p.r2;
++
++(async () => {
++	await waitFor(() => events.find((e) => e.event === 'ready'), 5000);
++	check(!!events.find((e) => e.event === 'ready'), 'the demo bridge started');
++
++	const browser = await puppeteer.launch({
++		executablePath: chromePath, headless: 'new',
++		args: ['--no-sandbox', '--autoplay-policy=no-user-gesture-required'],
++	});
++	const page = await browser.newPage();
++	const phone = (width, height) => page.emulate({
++		viewport: { width, height, deviceScaleFactor: 2, isMobile: true, hasTouch: true, isLandscape: width > height },
++		userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36',
++	});
++	await phone(844, 390);
++	const consoleErrors = [];
++	page.on('console', (m) => { if (m.type() === 'error') consoleErrors.push(m.text()); });
++	page.on('pageerror', (e) => consoleErrors.push(String(e)));
++	const cdp = await page.createCDPSession();
++
++	// fingers on the screen: a finger going down or moving is sent with all the fingers that are
++	// down, a finger lifting is sent on its own
++	const fingers = new Map();
++	const point = (id, p) => ({ id, x: p.x, y: p.y, radiusX: 8, radiusY: 8, force: 1 });
++	const points = () => Array.from(fingers.entries()).map(([id, p]) => point(id, p));
++	const down = async (id, x, y) => { fingers.set(id, { x, y }); await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: points() }); };
++	const move = async (id, x, y) => { fingers.set(id, { x, y }); await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: points() }); };
++	const up = async (id) => {
++		const p = fingers.get(id);
++		if (!p) return;
++		fingers.delete(id);
++		await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [point(id, p)] });
++	};
++	const centre = (id) => page.$eval('#' + id, (e) => { const r = e.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; });
++	const tap = async (finger, id, hold = 60) => { const c = await centre(id); await down(finger, c.x, c.y); await sleep(hold); await up(finger); };
++
++	await page.goto(URL);
++	check(await page.evaluate(() => document.body.classList.contains('touch')), 'a touch screen gets the controller on the screen');
++	await page.$eval('#pin', (e, pin) => { e.value = pin; }, PIN);
++	await page.tap('#go');
++	const playing = await page.waitForFunction(() => window.__bridge.pc && window.__bridge.pc.connectionState === 'connected'
++		&& window.__bridge.last && window.__bridge.last.framesDecoded > 30, { timeout: 20000 }).then(() => true).catch(() => false);
++	check(playing, 'the phone connects and the picture plays');
++	const shown = await page.evaluate(() => ({
++		pad: getComputedStyle(document.getElementById('pad')).display,
++		buttons: document.querySelectorAll('#pad .pb').length,
++		bar: getComputedStyle(document.getElementById('bar')).display,
++		locked: !!document.pointerLockElement,
++	}));
++	check(shown.pad === 'block' && shown.buttons === 19 && shown.bar === 'none' && !shown.locked, 'the controller shows: 18 buttons and the menu, no mouse capture', JSON.stringify(shown));
++	await sleep(300);
++	check(pads.length === 0, 'nothing is sent while nothing is touched', pads.length + ' messages');
++
++	// ---------- the left thumb moves ----------
++	await down(1, 150, 300);
++	await sleep(60);
++	check(await page.$eval('#padStick', (e) => e.classList.contains('on')), 'a stick appears where the left thumb lands');
++	for (let i = 1; i <= 6; i++) { await move(1, 150 + i * 14, 300); await sleep(16); }
++	await waitFor(() => now().lx > 28000, 1000);
++	check(now().lx > 28000 && Math.abs(now().ly) < 1500 && now().rx === 0, 'pushing the thumb right pushes the left stick right', show(now()));
++	for (let i = 1; i <= 6; i++) { await move(1, 234 - i * 14, 300 - i * 14); await sleep(16); }
++	await waitFor(() => now().ly < -28000, 1000);
++	check(now().ly < -28000 && Math.abs(now().lx) < 1500, 'and up pushes it up', show(now()));
++
++	// ---------- a second finger presses a button while the first keeps moving ----------
++	const cross = await centre('pb-cross');
++	await down(2, cross.x, cross.y);
++	await waitFor(() => now().buttons & BTN.CROSS, 1000);
++	check((now().buttons & BTN.CROSS) && now().ly < -28000, 'Cross is held while the stick stays pushed', show(now()));
++	check(await page.$eval('#pb-cross', (e) => e.classList.contains('on')), 'the held button lights up');
++	const triangle = await centre('pb-triangle');
++	await down(3, triangle.x, triangle.y);
++	await waitFor(() => now().buttons === (BTN.CROSS | BTN.TRIANGLE), 1000);
++	check(now().buttons === (BTN.CROSS | BTN.TRIANGLE) && now().ly < -28000, 'three fingers: stick, Cross and Triangle together', show(now()));
++	await up(3); await up(2);
++	await waitFor(() => now().buttons === 0, 1000);
++	check(now().buttons === 0 && now().ly < -28000, 'letting go of the buttons leaves the stick alone', show(now()));
++
++	// ---------- the right thumb swipes to look around ----------
++	const before = pads.length;
++	await down(4, 600, 250);
++	for (let i = 1; i <= 14; i++) { await move(4, 600 + i * 10, 250); await sleep(16); }
++	const swipe = pads.slice(before);
++	const maxRx = Math.max(0, ...swipe.map((p) => p.rx));
++	check(maxRx > 9000 && swipe.every((p) => Math.abs(p.ry) < 3000 && p.ly < -28000), 'swiping right turns the camera right, while still walking', 'right stick up to ' + maxRx);
++	await sleep(260); // the finger rests on the glass
++	check(now().rx === 0 && now().ry === 0 && now().ly < -28000, 'the camera stops when the finger stops', show(now()));
++	for (let i = 1; i <= 10; i++) { await move(4, 740, 250 - i * 9); await sleep(16); }
++	check(Math.min(0, ...pads.slice(-12).map((p) => p.ry)) < -9000, 'swiping up looks up', 'right stick ' + Math.min(0, ...pads.slice(-12).map((p) => p.ry)));
++	await up(4); await up(1);
++	await waitFor(() => idle(now()), 1500);
++	check(idle(now()), 'lifting every finger lets go of everything', show(now()));
++	check(!(await page.$eval('#padStick', (e) => e.classList.contains('on'))), 'the stick goes back to its place');
++
++	// ---------- fire, and aim with the same finger ----------
++	const r2 = await centre('pb-r2');
++	await down(1, r2.x, r2.y);
++	await waitFor(() => now().r2 === 255, 1000);
++	check(now().r2 === 255 && now().rx === 0, 'R2 is pressed all the way', show(now()));
++	const dragStart = pads.length;
++	for (let i = 1; i <= 12; i++) { await move(1, r2.x - i * 9, r2.y); await sleep(16); }
++	const drag = pads.slice(dragStart);
++	check(Math.min(0, ...drag.map((p) => p.rx)) < -9000 && drag.every((p) => p.r2 === 255), 'sliding the finger that holds R2 turns the camera, still firing', 'right stick down to ' + Math.min(0, ...drag.map((p) => p.rx)));
++	await up(1);
++	await waitFor(() => idle(now()), 1500);
++	check(idle(now()), 'and lets go of R2');
++
++	// ---------- L2 stays held after a double tap ----------
++	await tap(1, 'pb-l2');
++	await waitFor(() => now().l2 === 0 && pads.length > 0, 600);
++	await sleep(120);
++	await tap(1, 'pb-l2');
++	await sleep(250);
++	check(now().l2 === 255 && fingers.size === 0, 'a double tap keeps L2 held with no finger on it', show(now()));
++	const sq = await centre('pb-square');
++	await down(2, sq.x, sq.y);
++	await waitFor(() => now().buttons & BTN.SQUARE, 1000);
++	check(now().l2 === 255 && (now().buttons & BTN.SQUARE), 'other buttons work while L2 is held', show(now()));
++	await up(2);
++	await sleep(500);
++	await tap(1, 'pb-l2');
++	await waitFor(() => idle(now()), 1500);
++	check(idle(now()), 'one more tap lets go of L2', show(now()));
++
++	// ---------- every button is the right one ----------
++	const names = { cross: BTN.CROSS, circle: BTN.CIRCLE, square: BTN.SQUARE, triangle: BTN.TRIANGLE, left: BTN.LEFT, right: BTN.RIGHT, up: BTN.UP, down: BTN.DOWN,
++		l1: BTN.L1, r1: BTN.R1, l3: BTN.L3, r3: BTN.R3, options: BTN.OPTIONS, create: BTN.CREATE, touchpad: BTN.TOUCHPAD, ps: BTN.PS };
++	const wrong = [];
++	await sleep(400);
++	for (const [name, bit] of Object.entries(names)) {
++		const c = await centre('pb-' + name);
++		await down(1, c.x, c.y);
++		const got = await waitFor(() => now().buttons === bit && now().l2 === 0 && now().r2 === 0, 1000);
++		await up(1);
++		const gone = await waitFor(() => idle(now()), 1000);
++		if (!got || !gone) wrong.push(name);
++	}
++	check(wrong.length === 0, 'all sixteen buttons arrive as themselves and let go', wrong.join(', ') || 'cross to PS');
++	const seqs = pads.filter((p) => p.seq > 0).map((p) => p.seq);
++	if (seqs.length) check(seqs.every((s, i) => i === 0 || s > seqs[i - 1]), 'the console\'s side only ever takes a newer state', seqs.length + ' states');
++
++	// ---------- the safety releases ----------
++	await down(1, 150, 300);
++	await move(1, 240, 300);
++	const c2 = await centre('pb-circle');
++	await down(2, c2.x, c2.y);
++	await waitFor(() => now().lx > 20000 && (now().buttons & BTN.CIRCLE), 1000);
++	await page.evaluate(() => window.dispatchEvent(new Event('blur')));
++	await waitFor(() => idle(now()), 1500);
++	check(idle(now()), 'the page losing the screen lets go of everything, fingers still down');
++	await up(2); await up(1);
++	await sleep(200);
++	check(idle(now()), 'and nothing comes back when the fingers lift');
++
++	// a browser that stops answering: the bridge lets go on its own
++	await down(1, 150, 300);
++	await move(1, 240, 300);
++	await waitFor(() => now().lx > 20000, 1000);
++	const frozenAt = Date.now();
++	await page.evaluate(() => { const end = Date.now() + 2600; while (Date.now() < end) { /* frozen */ } });
++	const releasedAt = pads.find((p) => p._at > frozenAt + 200 && idle(p));
++	check(!!releasedAt, 'a frozen phone\'s stick is let go by the bridge', releasedAt ? (releasedAt._at - frozenAt) + ' ms' : 'not released');
++	await up(1);
++	await waitFor(() => idle(now()), 1500);
++
++	// ---------- a real controller connected to the phone ----------
++	await page.evaluate(() => {
++		const b = Array.from({ length: 18 }, () => ({ pressed: false, value: 0 }));
++		b[0] = { pressed: true, value: 1 }; b[7] = { pressed: true, value: 0.5 }; b[12] = { pressed: true, value: 1 };
++		window.__fakePad = { connected: true, mapping: 'standard', buttons: b, axes: [0.95, 0, 0, -0.95] };
++		navigator.getGamepads = () => [window.__fakePad];
++	});
++	await waitFor(() => now().buttons === (BTN.CROSS | BTN.UP) && now().lx > 28000, 1500);
++	check(now().buttons === (BTN.CROSS | BTN.UP) && now().lx > 28000 && now().ry < -28000 && now().r2 > 120 && now().r2 < 135 && now().l2 === 0,
++		'a real controller on the phone is passed on: buttons, sticks, and a trigger half pressed', show(now()));
++	await page.evaluate(() => { navigator.getGamepads = () => []; });
++	await waitFor(() => idle(now()), 1500);
++	check(idle(now()), 'and let go when it is');
++
++	// ---------- the menu and the settings ----------
++	await tap(1, 'pb-menu');
++	await sleep(150);
++	check(await page.$eval('#bar', (e) => getComputedStyle(e).display === 'flex'), 'the menu button opens the bar');
++	await page.tap('#padBtn');
++	await sleep(150);
++	check(await page.$eval('#padSet', (e) => getComputedStyle(e).display === 'block'), 'Controls opens the settings');
++	const sizeBefore = await page.$eval('#pb-cross', (e) => e.getBoundingClientRect().width);
++	await page.$eval('#psSize', (e) => { e.value = '1.3'; e.dispatchEvent(new Event('input', { bubbles: true })); });
++	await page.$eval('#psSens', (e) => { e.value = '2'; e.dispatchEvent(new Event('input', { bubbles: true })); });
++	const sizeAfter = await page.$eval('#pb-cross', (e) => e.getBoundingClientRect().width);
++	const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('chiakiPad') || '{}'));
++	check(sizeAfter > sizeBefore * 1.2 && saved.size === 1.3 && saved.sens === 2, 'bigger buttons and a faster look are applied and remembered', Math.round(sizeBefore) + ' to ' + Math.round(sizeAfter) + ' px');
++	await page.tap('#psReset');
++	await page.tap('#psDone');
++	check(Math.abs((await page.$eval('#pb-cross', (e) => e.getBoundingClientRect().width)) - sizeBefore) < 1, 'Reset puts them back');
++
++	// ---------- a second stick instead of swiping ----------
++	await page.evaluate(() => { const c = document.getElementById('psStick'); c.checked = true; c.dispatchEvent(new Event('change', { bubbles: true })); });
++	await down(1, 600, 250);
++	await move(1, 600, 320);
++	await waitFor(() => now().ry > 20000, 1000);
++	await sleep(250);
++	check(now().ry > 20000 && now().rx === 0, 'with the second stick, holding the thumb down keeps the camera turning', show(now()));
++	await up(1);
++	await waitFor(() => idle(now()), 1500);
++	await page.evaluate(() => { const c = document.getElementById('psStick'); c.checked = false; c.dispatchEvent(new Event('change', { bubbles: true })); });
++
++	// ---------- the buttons fit: small, wide and tall screens ----------
++	for (const [w, h] of [[844, 390], [667, 375], [932, 430], [390, 844], [360, 640]]) {
++		await phone(w, h);
++		await sleep(250);
++		const fit = await page.evaluate(() => {
++			const padBox = document.getElementById('pad').getBoundingClientRect();
++			const video = document.getElementById('video').getBoundingClientRect();
++			const boxes = Array.from(document.querySelectorAll('#pad .pb')).map((e) => { const r = e.getBoundingClientRect(); return { id: e.id, l: r.left, t: r.top, r: r.right, b: r.bottom, round: !e.classList.contains('pill') }; });
++			const outside = boxes.filter((b) => b.l < -0.5 || b.t < padBox.top - 0.5 || b.r > innerWidth + 0.5 || b.b > innerHeight + 0.5).map((b) => b.id);
++			const overlap = [];
++			for (let i = 0; i < boxes.length; i++) for (let j = i + 1; j < boxes.length; j++) {
++				const a = boxes[i], b = boxes[j];
++				if (a.round && b.round) {
++					// two round buttons touch when their middles are closer than their radii together
++					const d = Math.hypot((a.l + a.r) / 2 - (b.l + b.r) / 2, (a.t + a.b) / 2 - (b.t + b.b) / 2);
++					if (d < (a.r - a.l) / 2 + (b.r - b.l) / 2 + 2) overlap.push(a.id + '+' + b.id);
++				} else if (a.l < b.r - 1 && b.l < a.r - 1 && a.t < b.b - 1 && b.t < a.b - 1) overlap.push(a.id + '+' + b.id);
++			}
++			const small = boxes.filter((b) => b.r - b.l < 30 || b.b - b.t < 22).map((b) => b.id);
++			return { outside, overlap, small, padTop: Math.round(padBox.top), videoBottom: Math.round(video.bottom) };
++		});
++		const tall = h > w;
++		check(fit.outside.length === 0 && fit.overlap.length === 0 && fit.small.length === 0 && (tall ? fit.padTop >= fit.videoBottom - 1 && fit.padTop > 100 : fit.padTop === 0),
++			'on a ' + w + ' by ' + h + ' screen every button is on the screen, big enough, and none overlap' + (tall ? ', below the picture' : ''),
++			JSON.stringify(fit));
++	}
++	await phone(844, 390);
++
++	// ---------- leaving ----------
++	await down(1, 150, 300);
++	await move(1, 240, 300);
++	await waitFor(() => now().lx > 20000, 1000);
++	await tap(2, 'pb-menu');
++	await page.tap('#endBtn');
++	await waitFor(() => idle(now()), 2500);
++	check(idle(now()), 'disconnecting lets go of the stick');
++	fingers.clear();
++	check(await page.evaluate(() => getComputedStyle(document.getElementById('pad')).display === 'none'), 'the controller is put away with the session');
++
++	check(consoleErrors.length === 0, 'no errors in the page', consoleErrors.slice(0, 3).join(' | '));
++	await browser.close();
++	demo.stdin.write('stop\n');
++	await waitFor(() => events.find((e) => e.event === 'stopped'), 5000);
++	try { fs.rmSync(recordDir, { recursive: true, force: true }); } catch (e) {}
++	console.log(`${passes} passed, ${failures} failed`);
++	if (failures) console.log('--- demo stderr (last lines) ---\n' + stderr.split('\n').slice(-20).join('\n'));
++	process.exit(failures);
++})().catch((e) => {
++	console.log('FAIL test crashed: ' + (e && e.stack || e));
++	console.log('--- demo stderr (last lines) ---\n' + stderr.split('\n').slice(-20).join('\n'));
++	try { demo.kill(); } catch (x) {}
++	process.exit(100);
++});
+diff --git a/bridge/web/player.html b/bridge/web/player.html
+index 8c022c3..c3d9449 100644
+--- a/bridge/web/player.html
++++ b/bridge/web/player.html
+@@ -2,7 +2,11 @@
+ <html lang="en">
+ <head>
+ <meta charset="utf-8">
+-<meta name="viewport" content="width=device-width, initial-scale=1">
++<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
++<meta name="mobile-web-app-capable" content="yes">
++<meta name="apple-mobile-web-app-capable" content="yes">
++<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
++<meta name="apple-mobile-web-app-title" content="PS5 play">
+ <meta name="referrer" content="no-referrer">
+ <link rel="icon" href="data:,">
+ <title>chiaki-ng · browser play</title>
+@@ -40,18 +44,48 @@
+ 	#delay { position: fixed; right: 12px; bottom: 12px; padding: 6px 10px; font-size: 12px; color: var(--quiet); font-variant-numeric: tabular-nums; display: none; }
+ 	#delay.show { display: block; }
+ 	#delay b { color: var(--text); }
++	/* ----- touch play: the controller on the screen (phones and tablets) ----- */
++	#pad { position: fixed; inset: 0; display: none; touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; overflow: hidden; --ps: 1; --po: .7; }
++	body.touch.playing #pad { display: block; }
++	/* only the picture and the controller swallow touches: the PIN box, the bar and the settings keep the browser's own behaviour */
++	body.touch { overscroll-behavior: none; }
++	body.touch #stage { touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
++	body.touch #video { cursor: default; }
++	body.touch #delay.show { display: none; }
++	body.touch #bar.show { display: none; }
++	body.touch #bar.show.open { display: flex; top: calc(12vmin + env(safe-area-inset-top, 0px)); }
++	body.touch #hint { pointer-events: none; bottom: auto; top: calc(13vmin + env(safe-area-inset-top, 0px)); }
++	.pb { position: absolute; width: calc(var(--w, 13) * var(--ps) * 1vmin); height: calc(var(--h, var(--w, 13)) * var(--ps) * 1vmin); border-radius: 50%; border: 1.5px solid rgba(255, 255, 255, .6); background: rgba(16, 20, 30, .38); color: #fff; opacity: var(--po); font: 600 calc(4.4vmin * var(--ps))/1 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; display: flex; align-items: center; justify-content: center; }
++	.pb.pill { border-radius: 2.4vmin; font-size: calc(2.9vmin * var(--ps)); font-weight: 500; }
++	.pb.on { background: rgba(255, 255, 255, .45); border-color: #fff; opacity: 1; }
++	#padStick { position: absolute; left: calc(9vmin + env(safe-area-inset-left, 0px)); bottom: calc(7vmin + env(safe-area-inset-bottom, 0px)); width: calc(26vmin * var(--ps)); height: calc(26vmin * var(--ps)); border-radius: 50%; border: 1.5px solid rgba(255, 255, 255, .45); background: rgba(16, 20, 30, .25); opacity: calc(var(--po) * .7); pointer-events: none; }
++	#padStick.on { opacity: 1; border-color: #fff; }
++	#padKnob { position: absolute; left: 27%; top: 27%; width: 46%; height: 46%; border-radius: 50%; background: rgba(255, 255, 255, .6); }
++	#padSet { display: none; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(380px, 92vw); max-height: 92vh; overflow: auto; padding: 18px; }
++	#padSet.show { display: block; }
++	#padSet label { display: block; margin: 12px 0; font-size: 14px; color: var(--quiet); }
++	#padSet input[type=range] { display: block; width: 100%; margin-top: 6px; }
++	#padSet .row { display: flex; gap: 10px; justify-content: flex-end; margin-top: 14px; }
++	#connect { max-height: 96vh; overflow: auto; }
++	@media (max-height: 400px) { #connect { padding: 14px 22px; } #connect p { margin-bottom: 10px; } #connectMsg { min-height: 0; margin-top: 8px; } }
++	@media (orientation: portrait) {
++		/* the picture on top, the controller below it: nothing covers the game */
++		body.touch.playing #stage { bottom: auto; height: 56.25vw; }
++		body.touch.playing #pad { top: 56.25vw; }
++	}
+ 	audio { display: none; }
+ </style>
+ </head>
+ <body>
+ <div id="stage"><video id="video" autoplay playsinline muted></video></div>
+ <audio id="audio" autoplay></audio>
++<div id="pad"><div id="padStick"><div id="padKnob"></div></div></div>
+ 
+ <div id="connect" class="panel">
+ 	<h1>Play from the browser</h1>
+ 	<p>Type the PIN shown in chiaki-ng's browser play window on the computer next to the PS5.</p>
+ 	<label for="pin">PIN</label>
+-	<input id="pin" inputmode="numeric" autocomplete="off" maxlength="6" placeholder="••••••">
++	<input id="pin" inputmode="numeric" pattern="[0-9]*" enterkeyhint="go" autocomplete="off" maxlength="6" placeholder="••••••">
+ 	<button id="go" class="primary">Connect</button>
+ 	<div id="connectMsg"></div>
+ 	<div id="streamState"></div>
+@@ -61,10 +95,20 @@
+ 	<span><span id="conDot" class="dot"></span><span id="conText">Connecting</span></span>
+ 	<span id="stats"></span>
+ 	<button id="fullBtn" title="Full screen. In Chrome and Edge this also keeps Esc and system keys for the game.">Full screen</button>
++	<button id="padBtn" title="The controller on the screen: its size, how clearly it shows, and how fast swiping looks around">Controls</button>
+ 	<button id="muteBtn">Sound on</button>
+ 	<button id="endBtn">Disconnect</button>
+ </div>
+ <div id="hint" class="panel"></div>
++<div id="padSet" class="panel">
++	<b>The controller on the screen</b>
++	<label>Looking around: how fast a swipe turns the camera <input id="psSens" type="range" min="0.3" max="3" step="0.1"></label>
++	<label>Size of the buttons <input id="psSize" type="range" min="0.7" max="1.4" step="0.05"></label>
++	<label>How clearly the buttons show <input id="psOpacity" type="range" min="0.25" max="1" step="0.05"></label>
++	<label><input id="psStick" type="checkbox"> Look around with a second stick instead of swiping</label>
++	<label><input id="psOn" type="checkbox"> Show the controller on the screen</label>
++	<div class="row"><button id="psReset">Reset</button><button id="psDone">Done</button></div>
++</div>
+ <div id="delay" class="panel"></div>
+ 
+ <script>
+@@ -177,9 +221,10 @@ async function connect() {
+ 					if (t.startsWith('q ')) S.inputRtt = performance.now() - parseFloat(t.slice(2));
+ 					else if (t === 's 1') {
+ 						if (S.streamWasOff) hint('The stream is back.', 3000);
+-						else if (!S.stream) hint('The stream has started. Click the picture to play.', 5000);
++						else if (!S.stream) hint(S.touch ? 'The stream has started.' : 'The stream has started. Click the picture to play.', 5000);
+ 						S.stream = true;
+ 						S.streamWasOff = false;
++						if (P.sent !== PAD_IDLE) P.sent = ''; // the controller on the screen is told again as well
+ 						// a new stream: what is held right now counts for it
+ 						for (const id of S.held) sendCtl(/^b\d$/.test(id) ? 'bd ' + id.slice(1) : 'kd ' + id);
+ 					}
+@@ -204,7 +249,7 @@ async function connect() {
+ 			const st = pc.connectionState;
+ 			if (st === 'connected') {
+ 				setCon('Connected', 'good');
+-				if (S.stream) hint('Click the picture to play. Esc gives the mouse back.', 6000);
++				if (S.stream) hint(S.touch ? 'Left thumb moves, right thumb looks around. \u2630 opens the menu.' : 'Click the picture to play. Esc gives the mouse back.', 6000);
+ 				else hint('Connected. The picture comes when the stream starts in chiaki-ng.', 0);
+ 				keepAwake();
+ 			}
+@@ -224,6 +269,10 @@ async function connect() {
+ 		S.timers.push(setInterval(() => sendCtl('h'), 250));
+ 		S.timers.push(setInterval(() => sendCtl('p ' + performance.now().toFixed(1)), 1000));
+ 		S.timers.push(setInterval(updateStats, 1000));
++		// the controller on the screen, or a real one: looked at 125 times a second, sent when it changes
++		P.seq = 0; P.sent = PAD_IDLE; P.sentKeys = '0 0 0'; P.sentAt = 0;
++		S.timers.push(setInterval(padTick, 8));
++		document.body.classList.add('playing');
+ 		watchRefresh();
+ 	} catch (e) {
+ 		endSession(e.message || String(e));
+@@ -244,6 +293,8 @@ function endSession(message) {
+ 	S.pc = S.ctl = S.mv = S.id = null; S.prev = null;
+ 	video.srcObject = null; audio.srcObject = null;
+ 	$('bar').classList.remove('show'); $('delay').classList.remove('show');
++	$('bar').classList.remove('open'); $('padSet').classList.remove('show');
++	document.body.classList.remove('playing');
+ 	$('connect').style.display = '';
+ 	setMsg(message || '', !!message);
+ 	if (S.wakeLock) { S.wakeLock.release().catch(() => {}); S.wakeLock = null; }
+@@ -258,10 +309,11 @@ async function keepAwake() {
+ function releaseAll(why) {
+ 	if (S.held.size || S.wheel) sendCtl('r');
+ 	S.held.clear(); S.wheel = 0;
++	padReset();
+ }
+ 
+ function lockPointer() {
+-	if (!S.pc || S.locked) return;
++	if (!S.pc || S.locked || S.touch) return; // a touch screen plays with the controller on the screen
+ 	let p;
+ 	try { p = stage.requestPointerLock({ unadjustedMovement: true }); } catch (e) { p = null; }
+ 	if (p && p.catch) p.catch(() => { try { stage.requestPointerLock(); } catch (e) {} });
+@@ -346,10 +398,20 @@ $('fullBtn').addEventListener('click', async () => {
+ 	try {
+ 		if (document.fullscreenElement) { await document.exitFullscreen(); return; }
+ 		await document.documentElement.requestFullscreen();
++		if (S.touch) {
++			// a phone: turn the picture sideways where the browser allows it
++			try { if (screen.orientation && screen.orientation.lock) await screen.orientation.lock('landscape'); } catch (e) {}
++			$('bar').classList.remove('open');
++			return;
++		}
+ 		if (canLockKeys) { try { await navigator.keyboard.lock(); } catch (e) {} }
+ 		lockPointer();
+ 		hint(canLockKeys ? 'Full screen: Esc goes to the game. Hold Esc to leave full screen.' : 'Full screen. Esc gives the mouse back.', 4000);
+-	} catch (e) { hint('Full screen is not available here.', 3000); }
++	} catch (e) {
++		hint(S.touch && /iPhone|iPod/.test(navigator.userAgent || '')
++			? 'An iPhone has no full screen for web pages. Tap Share, then Add to Home Screen, and open it from there.'
++			: 'Full screen is not available here.', 7000);
++	}
+ });
+ document.addEventListener('fullscreenchange', () => {
+ 	if (!document.fullscreenElement && canLockKeys) { try { navigator.keyboard.unlock(); } catch (e) {} }
+@@ -524,6 +586,305 @@ function render(o) {
+ 	if (net != null) setCon(S.pc && S.pc.connectionState === 'connected' ? 'Connected' : $('conText').textContent, net < 40 ? 'good' : net < 80 ? 'warn' : 'bad');
+ }
+ 
++// ---------- a controller on the screen (phones and tablets), and a real controller ----------
++// A phone has no keyboard and cannot capture a mouse. On a touch screen the page shows the
++// PlayStation controller's buttons over the picture: the left thumb moves (a stick appears
++// where it lands), the right thumb swipes to look around, and every button can be held while
++// other fingers do something else. Dragging a held fire or face button looks around as well.
++// The whole controller is sent as it is now ("g ..."), on the fast channel at every change,
++// on the reliable one when buttons change, and again every 100 ms while anything is held, so
++// a lost message cannot leave a button down. A real controller connected to this device
++// (Bluetooth or USB) is read the same way and added in.
++const PAD = { CROSS: 1, CIRCLE: 2, SQUARE: 4, TRIANGLE: 8, LEFT: 16, RIGHT: 32, UP: 64, DOWN: 128, L1: 256, R1: 512,
++	L3: 1024, R3: 2048, OPTIONS: 4096, CREATE: 8192, TOUCHPAD: 16384, PS: 32768 };
++// name, label, a PAD bit or 'l2' / 'r2', the edge it is measured from (l, r, or c for the
++// middle), distance from that edge, top or bottom, distance from there, width, and height
++// when it is not round. All in hundredths of the screen's shorter side.
++const PAD_BUTTONS = [
++	['cross', '✕', PAD.CROSS, 'r', 19, 'b', 8, 14],
++	['circle', '○', PAD.CIRCLE, 'r', 6, 'b', 21, 14],
++	['square', '□', PAD.SQUARE, 'r', 32, 'b', 21, 14],
++	['triangle', '△', PAD.TRIANGLE, 'r', 19, 'b', 34, 14],
++	['r2', 'R2', 'r2', 'r', 4, 'b', 53, 16],
++	['r1', 'R1', PAD.R1, 'r', 23, 'b', 56, 12],
++	['r3', 'R3', PAD.R3, 'r', 36, 'b', 2, 10],
++	['l2', 'L2', 'l2', 'l', 4, 't', 12, 14],
++	['l1', 'L1', PAD.L1, 'l', 21, 't', 13, 12],
++	['l3', 'L3', PAD.L3, 'l', 36, 'b', 2, 10],
++	['up', '▲', PAD.UP, 'l', 13, 'b', 60, 10],
++	['down', '▼', PAD.DOWN, 'l', 13, 'b', 40, 10],
++	['left', '◀︎', PAD.LEFT, 'l', 3, 'b', 50, 10],
++	['right', '▶︎', PAD.RIGHT, 'l', 23, 'b', 50, 10],
++	['create', 'Create', PAD.CREATE, 'c', -33, 't', 2, 13, 7],
++	['touchpad', 'Pad', PAD.TOUCHPAD, 'c', -16.5, 't', 2, 13, 7],
++	['ps', 'PS', PAD.PS, 'c', 0, 't', 2, 13, 7],
++	['options', 'Options', PAD.OPTIONS, 'c', 16.5, 't', 2, 13, 7],
++	['menu', '☰', 'menu', 'c', 33, 't', 2, 13, 7],
++];
++// held buttons whose finger, when it slides, also turns the camera
++const PAD_DRAG_LOOKS = new Set(['r2', 'l2', 'r1', String(PAD.CROSS), String(PAD.CIRCLE), String(PAD.SQUARE), String(PAD.TRIANGLE)]);
++const PAD_IDLE = '0 0 0 0 0 0 0';
++const PAD_DEFAULTS = { sens: 1, size: 1, opacity: 0.7, stick: false };
++const pad = $('pad');
++const P = {
++	seq: 0, sent: PAD_IDLE, sentKeys: '0 0 0', sentAt: 0, // what the bridge was told last
++	pointers: new Map(),  // finger -> what it is doing
++	down: new Map(),      // button -> how many fingers hold it
++	latched: new Set(),   // L2 stays held after a double tap, until the next tap
++	look: [],             // the last moments of swiping: { t, dx, dy }
++	lastTap: {},
++	set: Object.assign({}, PAD_DEFAULTS),
++};
++S.pad = P; // read by automatic tests; harmless otherwise
++
++function buildPad() {
++	for (const [name, label, what, side, x, vside, y, w, h] of PAD_BUTTONS) {
++		const b = document.createElement('div');
++		b.className = 'pb' + (h ? ' pill' : '');
++		b.id = 'pb-' + name;
++		b.textContent = label;
++		b.dataset.what = String(what);
++		b.style.setProperty('--w', w);
++		if (h) b.style.setProperty('--h', h);
++		if (side === 'c') b.style.left = 'calc(50% + ' + (x - w / 2) + 'vmin)';
++		else if (side === 'l') b.style.left = 'calc(' + x + 'vmin + env(safe-area-inset-left, 0px))';
++		else b.style.right = 'calc(' + x + 'vmin + env(safe-area-inset-right, 0px))';
++		if (vside === 'b') b.style.bottom = 'calc(' + y + 'vmin + env(safe-area-inset-bottom, 0px))';
++		else b.style.top = 'calc(' + y + 'vmin + env(safe-area-inset-top, 0px))';
++		pad.appendChild(b);
++	}
++}
++
++function loadPadSettings() {
++	try {
++		const saved = JSON.parse(localStorage.getItem('chiakiPad') || 'null');
++		if (saved && typeof saved === 'object') {
++			for (const k of Object.keys(PAD_DEFAULTS)) if (typeof saved[k] === typeof PAD_DEFAULTS[k]) P.set[k] = saved[k];
++		}
++	} catch (e) { /* no storage here: the defaults stay */ }
++	P.set.sens = Math.min(3, Math.max(0.3, P.set.sens));
++	P.set.size = Math.min(1.4, Math.max(0.7, P.set.size));
++	P.set.opacity = Math.min(1, Math.max(0.25, P.set.opacity));
++}
++function applyPadSettings(save) {
++	pad.style.setProperty('--ps', P.set.size);
++	pad.style.setProperty('--po', P.set.opacity);
++	$('psSens').value = P.set.sens; $('psSize').value = P.set.size; $('psOpacity').value = P.set.opacity;
++	$('psStick').checked = P.set.stick; $('psOn').checked = !!S.touch;
++	if (save) { try { localStorage.setItem('chiakiPad', JSON.stringify(P.set)); } catch (e) {} }
++}
++
++function setTouch(on) {
++	if (!!S.touch === on) return;
++	S.touch = on;
++	document.body.classList.toggle('touch', on);
++	if (on && document.pointerLockElement) document.exitPointerLock();
++	if (!on) padReset();
++	$('psOn').checked = on;
++}
++
++// a stick's position as the console wants it: a small dead zone in the middle, then all the way
++function stickOut(x, y) {
++	const m = Math.hypot(x, y);
++	if (!(m > 0.1)) return [0, 0];
++	const k = Math.min(1, (m - 0.1) / 0.9) / m;
++	return [Math.max(-32768, Math.min(32767, Math.round(x * k * 32767))), Math.max(-32768, Math.min(32767, Math.round(y * k * 32767)))];
++}
++function stickRadius() { return Math.max(30, Math.min(innerWidth, innerHeight) * 0.13 * P.set.size); }
++
++function showStick(x, y, vx, vy) {
++	const base = $('padStick'), knob = $('padKnob');
++	if (x != null) {
++		const R = stickRadius();
++		base.style.left = (x - R) + 'px'; base.style.top = (y - R) + 'px'; base.style.bottom = 'auto';
++	}
++	base.classList.add('on');
++	knob.style.transform = 'translate(' + (vx * 58) + '%, ' + (vy * 58) + '%)';
++}
++function hideStick() {
++	const base = $('padStick');
++	base.classList.remove('on');
++	base.style.left = ''; base.style.top = ''; base.style.bottom = '';
++	$('padKnob').style.transform = '';
++}
++
++function padHold(role, down) {
++	const what = role.what;
++	const n = (P.down.get(what) || 0) + (down ? 1 : -1);
++	if (n > 0) P.down.set(what, n); else P.down.delete(what);
++	if (what === 'l2' && down) {
++		// aiming needs a finger that is busy elsewhere: a double tap keeps L2 held, one more tap lets go
++		const now = performance.now();
++		if (P.latched.has('l2')) P.latched.delete('l2');
++		else if (now - (P.lastTap.l2 || 0) < 320) P.latched.add('l2');
++		P.lastTap.l2 = now;
++	}
++	role.el.classList.toggle('on', n > 0 || P.latched.has(what));
++	if (down && navigator.vibrate) { try { navigator.vibrate(8); } catch (e) {} }
++}
++
++function padDown(e) {
++	if (!S.pc || !S.touch) return;
++	e.preventDefault();
++	if (P.pointers.has(e.pointerId)) return;
++	const el = e.target && e.target.closest ? e.target.closest('.pb') : null;
++	if (el && el.dataset.what === 'menu') { $('bar').classList.toggle('open'); return; }
++	try { pad.setPointerCapture(e.pointerId); } catch (x) {}
++	const r = pad.getBoundingClientRect();
++	const x = e.clientX - r.left, y = e.clientY - r.top;
++	const busy = (type) => { for (const p of P.pointers.values()) if (p.type === type) return true; return false; };
++	let role;
++	if (el) {
++		role = { type: 'btn', el, what: el.dataset.what, x: e.clientX, y: e.clientY, moved: 0 };
++		padHold(role, true);
++	} else if (x < r.width * 0.45 && !busy('move')) {
++		role = { type: 'move', ox: e.clientX, oy: e.clientY, vx: 0, vy: 0 };
++		showStick(x, y, 0, 0);
++	} else if (P.set.stick && !busy('aim')) {
++		role = { type: 'aim', ox: e.clientX, oy: e.clientY, vx: 0, vy: 0 };
++	} else role = { type: 'look', x: e.clientX, y: e.clientY };
++	P.pointers.set(e.pointerId, role);
++	padTick();
++}
++function padMoved(e) {
++	const role = P.pointers.get(e.pointerId);
++	if (!role) return;
++	e.preventDefault();
++	if (role.type === 'move' || role.type === 'aim') {
++		const R = stickRadius();
++		let vx = (e.clientX - role.ox) / R, vy = (e.clientY - role.oy) / R;
++		const m = Math.hypot(vx, vy);
++		if (m > 1) { vx /= m; vy /= m; }
++		role.vx = vx; role.vy = vy;
++		if (role.type === 'move') showStick(null, null, vx, vy);
++	} else {
++		const dx = e.clientX - role.x, dy = e.clientY - role.y;
++		role.x = e.clientX; role.y = e.clientY;
++		if (role.type === 'btn') {
++			// a held button: the camera follows once the finger has clearly slid
++			if (!PAD_DRAG_LOOKS.has(role.what)) return;
++			role.moved += Math.hypot(dx, dy);
++			if (role.moved < 10) return;
++		}
++		if (dx || dy) P.look.push({ t: performance.now(), dx, dy });
++	}
++	padTick();
++}
++function padUp(e) {
++	const role = P.pointers.get(e.pointerId);
++	if (!role) return;
++	P.pointers.delete(e.pointerId);
++	if (role.type === 'btn') padHold(role, false);
++	if (role.type === 'move') hideStick();
++	padTick();
++}
++
++// swiping: the camera turns as fast as the finger moves, and stops when it stops
++const LOOK_WINDOW_MS = 56, LOOK_FULL = 900, LOOK_FLOOR = 0.12;
++function lookNow(now) {
++	while (P.look.length && now - P.look[0].t > LOOK_WINDOW_MS) P.look.shift();
++	if (!P.look.length) return [0, 0];
++	let dx = 0, dy = 0;
++	for (const s of P.look) { dx += s.dx; dy += s.dy; }
++	const full = LOOK_FULL / P.set.sens; // pixels a second for the stick pushed all the way
++	const vx = dx / (LOOK_WINDOW_MS / 1000) / full, vy = dy / (LOOK_WINDOW_MS / 1000) / full;
++	const m = Math.hypot(vx, vy);
++	if (m < 0.004) return [0, 0];
++	// games ignore a stick that is barely pushed: start just past that, so a slow swipe still turns
++	const out = LOOK_FLOOR + (1 - LOOK_FLOOR) * Math.min(1, m);
++	return [Math.round(vx / m * out * 32767), Math.round(vy / m * out * 32767)];
++}
++
++// a real controller connected to this device, in the layout browsers call "standard"
++const GAMEPAD_BUTTONS = [[0, PAD.CROSS], [1, PAD.CIRCLE], [2, PAD.SQUARE], [3, PAD.TRIANGLE], [4, PAD.L1], [5, PAD.R1], [8, PAD.CREATE],
++	[9, PAD.OPTIONS], [10, PAD.L3], [11, PAD.R3], [12, PAD.UP], [13, PAD.DOWN], [14, PAD.LEFT], [15, PAD.RIGHT], [16, PAD.PS], [17, PAD.TOUCHPAD]];
++function readGamepad() {
++	if (!navigator.getGamepads) return null;
++	let pads;
++	try { pads = navigator.getGamepads(); } catch (e) { return null; }
++	if (!pads) return null;
++	for (let i = 0; i < pads.length; i++) {
++		const g = pads[i];
++		if (!g || g.connected === false || g.mapping !== 'standard' || !g.buttons || !g.axes) continue;
++		const value = (n) => { const b = g.buttons[n]; return b ? (typeof b === 'number' ? b : (b.value || (b.pressed ? 1 : 0))) : 0; };
++		let buttons = 0;
++		for (const [n, bit] of GAMEPAD_BUTTONS) if (value(n) > 0.5) buttons |= bit;
++		const [lx, ly] = stickOut(g.axes[0] || 0, g.axes[1] || 0), [rx, ry] = stickOut(g.axes[2] || 0, g.axes[3] || 0);
++		const trigger = (n) => Math.max(0, Math.min(255, Math.round(value(n) * 255)));
++		return { buttons, lx, ly, rx, ry, l2: trigger(6), r2: trigger(7) };
++	}
++	return null;
++}
++
++function padState(now) {
++	const s = { buttons: 0, lx: 0, ly: 0, rx: 0, ry: 0, l2: 0, r2: 0 };
++	for (const what of P.down.keys()) {
++		if (what === 'l2') s.l2 = 255; else if (what === 'r2') s.r2 = 255; else s.buttons |= Number(what);
++	}
++	if (P.latched.has('l2')) s.l2 = 255;
++	for (const role of P.pointers.values()) {
++		if (role.type === 'move') [s.lx, s.ly] = stickOut(role.vx, role.vy);
++		else if (role.type === 'aim') [s.rx, s.ry] = stickOut(role.vx, role.vy);
++	}
++	const [kx, ky] = lookNow(now);
++	if (kx || ky) { s.rx = kx; s.ry = ky; }
++	const g = readGamepad();
++	if (g) {
++		s.buttons |= g.buttons; s.l2 = Math.max(s.l2, g.l2); s.r2 = Math.max(s.r2, g.r2);
++		if (Math.hypot(g.lx, g.ly) > Math.hypot(s.lx, s.ly)) { s.lx = g.lx; s.ly = g.ly; }
++		if (Math.hypot(g.rx, g.ry) > Math.hypot(s.rx, s.ry)) { s.rx = g.rx; s.ry = g.ry; }
++	}
++	return s;
++}
++
++function padTick() {
++	if (!S.pc) return;
++	const now = performance.now();
++	const s = padState(now);
++	const body = s.buttons + ' ' + s.lx + ' ' + s.ly + ' ' + s.rx + ' ' + s.ry + ' ' + s.l2 + ' ' + s.r2;
++	const keys = s.buttons + ' ' + s.l2 + ' ' + s.r2;
++	const idle = body === PAD_IDLE;
++	if (body === P.sent && (idle || now - P.sentAt < 100)) return;
++	const msg = 'g ' + (P.seq + 1) + ' ' + body;
++	let ok = sendMove(msg);
++	// buttons going down or up, and everything being let go, must arrive: those go on the reliable channel too
++	if (keys !== P.sentKeys || idle) ok = sendCtl(msg) || ok;
++	if (!ok) return; // the channels are not open yet, or the fast one is full: the next tick tries again
++	P.seq++; P.sent = body; P.sentKeys = keys; P.sentAt = now;
++}
++
++// let go of everything on the screen's controller (the page is hidden, the stream stopped, the session ended)
++function padReset() {
++	P.pointers.clear(); P.down.clear(); P.latched.clear(); P.look.length = 0;
++	hideStick();
++	for (const el of pad.querySelectorAll('.pb.on')) el.classList.remove('on');
++	padTick();
++}
++
++pad.addEventListener('pointerdown', padDown);
++pad.addEventListener('pointermove', padMoved);
++pad.addEventListener('pointerup', padUp);
++pad.addEventListener('pointercancel', padUp);
++pad.addEventListener('lostpointercapture', padUp);
++// the browser's own answers to touches (scrolling, zooming, the long-press menu) are not wanted here
++for (const type of ['touchstart', 'touchmove', 'touchend', 'gesturestart', 'contextmenu', 'dblclick'])
++	pad.addEventListener(type, (e) => { if (e.cancelable) e.preventDefault(); }, { passive: false });
++// a device with a mouse and a touch screen shows the controller when the screen is first touched
++window.addEventListener('touchstart', () => { if (!S.touch && !S.touchOff) setTouch(true); }, { passive: true });
++
++$('padBtn').addEventListener('click', () => { applyPadSettings(false); $('padSet').classList.add('show'); $('bar').classList.remove('open'); });
++$('psDone').addEventListener('click', () => $('padSet').classList.remove('show'));
++$('psReset').addEventListener('click', () => { Object.assign(P.set, PAD_DEFAULTS); applyPadSettings(true); });
++for (const [id, key] of [['psSens', 'sens'], ['psSize', 'size'], ['psOpacity', 'opacity']])
++	$(id).addEventListener('input', (e) => { P.set[key] = Number(e.target.value) || PAD_DEFAULTS[key]; applyPadSettings(true); });
++$('psStick').addEventListener('change', (e) => { P.set.stick = e.target.checked; padReset(); applyPadSettings(true); });
++$('psOn').addEventListener('change', (e) => { S.touchOff = !e.target.checked; setTouch(e.target.checked); });
++
++buildPad();
++loadPadSettings();
++if (window.matchMedia && matchMedia('(pointer: coarse)').matches) setTouch(true);
++applyPadSettings(false);
++
+ // show the bar for a moment when the mouse comes back to it while playing
+ document.addEventListener('pointerlockchange', () => { if (!S.locked) $('bar').classList.remove('peek'); });
+ 
+diff --git a/gui/include/bridgehost.h b/gui/include/bridgehost.h
+index 2c07345..8b3b196 100644
+--- a/gui/include/bridgehost.h
++++ b/gui/include/bridgehost.h
+@@ -8,7 +8,10 @@
+ // (BridgeHost::PushVideo, PushAudio...). The bridge hands back keyframe requests, which go
+ // to the console, and the browser's keys and mouse, which go to a second KbmInput of that
+ // session. That KbmInput maps them with the same settings as the local keyboard and mouse, and
+-// its controller state is sent together with every other input.
++// its controller state is sent together with every other input. A phone has no keyboard: its
++// page shows a controller on the screen and sends that controller's state as it is, which goes
++// to the session directly (StreamSession::BridgeSetPad). A real controller in the browser
++// comes the same way.
+ //
+ // Every browser session is also recorded, one line a second, to find where delay comes from
+ // (bridgerecorder.h).
+@@ -109,6 +112,9 @@ class BridgeHost : public QObject
+ 		// the browser's input waiting for the application's thread; used on that thread only
+ 		double input_wait_sum_ms = 0.0, input_wait_max_ms = 0.0;
+ 		int input_wait_count = 0;
++		// the browser's controller: what the window was last told about it
++		bool pad_shown = false;
++		quint32 pad_buttons_shown = 0;
+ 
+ 		std::mutex session_mutex; // guards session and viewer_playing
+ 		StreamSession *session = nullptr;
+diff --git a/gui/include/streamsession.h b/gui/include/streamsession.h
+index 8b7563b..45260a4 100755
+--- a/gui/include/streamsession.h
++++ b/gui/include/streamsession.h
+@@ -229,6 +229,7 @@ class StreamSession : public QObject
+ 		// Browser play (bridgehost.h): the browser's keys and mouse, kept apart from this
+ 		// computer's so that neither can capture or release the other
+ 		KbmInput *kbm_remote = nullptr;
++		ChiakiControllerState bridge_pad_state; // the browser's controller (BridgeSetPad); set idle in the constructor
+ 		ChiakiAudioSink bridge_audio_inner = {}; // the sound goes on to here after the browser's copy
+ 		static bool BridgeVideoSampleCb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user);
+ 		static void BridgeAudioHeaderCb(ChiakiAudioHeader *header, void *user);
+@@ -396,6 +397,11 @@ class StreamSession : public QObject
+ 		/// For the recording of a browser session: the link to the PS5 and this computer's own
+ 		/// decoder since the last call. On the application's thread.
+ 		BridgeLinkSample BridgeTakeLinkSample();
++		/// The browser's controller as it is now (a phone's on-screen controls, or a real
++		/// controller in the browser): buttons are ChiakiControllerButton bits, sticks
++		/// -32768..32767, triggers 0..255. It is sent to the console together with every other
++		/// input. All zero lets go of it. On the application's thread.
++		void BridgeSetPad(quint32 buttons, int left_x, int left_y, int right_x, int right_y, int l2, int r2);
+ #endif
+ 		void HandleKeyboardEvent(QKeyEvent *event);
+ 		void HandleTouchEvent(QTouchEvent *event, qreal width, qreal height);
+diff --git a/gui/src/bridgehost.cpp b/gui/src/bridgehost.cpp
+index 8fbf1ab..f327618 100644
+--- a/gui/src/bridgehost.cpp
++++ b/gui/src/bridgehost.cpp
+@@ -26,10 +26,28 @@
+ #include <QVBoxLayout>
+ #include <QWidget>
+ 
++#include <chiaki/controller.h>
++
+ #include <chrono>
+ 
+ Q_LOGGING_CATEGORY(chiakiBridge, "chiaki.bridge", QtInfoMsg);
+ 
++// the page's controller buttons arrive in the order of chiaki's own, so they are handed on as they are
++// (compared as plain numbers: they are two different enums)
++static constexpr bool SameBit(chiaki_bridge::PadButton ours, ChiakiControllerButton theirs)
++{
++	return static_cast<uint32_t>(ours) == static_cast<uint32_t>(theirs);
++}
++static_assert(SameBit(chiaki_bridge::PAD_CROSS, CHIAKI_CONTROLLER_BUTTON_CROSS) && SameBit(chiaki_bridge::PAD_CIRCLE, CHIAKI_CONTROLLER_BUTTON_MOON)
++	&& SameBit(chiaki_bridge::PAD_SQUARE, CHIAKI_CONTROLLER_BUTTON_BOX) && SameBit(chiaki_bridge::PAD_TRIANGLE, CHIAKI_CONTROLLER_BUTTON_PYRAMID)
++	&& SameBit(chiaki_bridge::PAD_LEFT, CHIAKI_CONTROLLER_BUTTON_DPAD_LEFT) && SameBit(chiaki_bridge::PAD_RIGHT, CHIAKI_CONTROLLER_BUTTON_DPAD_RIGHT)
++	&& SameBit(chiaki_bridge::PAD_UP, CHIAKI_CONTROLLER_BUTTON_DPAD_UP) && SameBit(chiaki_bridge::PAD_DOWN, CHIAKI_CONTROLLER_BUTTON_DPAD_DOWN)
++	&& SameBit(chiaki_bridge::PAD_L1, CHIAKI_CONTROLLER_BUTTON_L1) && SameBit(chiaki_bridge::PAD_R1, CHIAKI_CONTROLLER_BUTTON_R1)
++	&& SameBit(chiaki_bridge::PAD_L3, CHIAKI_CONTROLLER_BUTTON_L3) && SameBit(chiaki_bridge::PAD_R3, CHIAKI_CONTROLLER_BUTTON_R3)
++	&& SameBit(chiaki_bridge::PAD_OPTIONS, CHIAKI_CONTROLLER_BUTTON_OPTIONS) && SameBit(chiaki_bridge::PAD_CREATE, CHIAKI_CONTROLLER_BUTTON_SHARE)
++	&& SameBit(chiaki_bridge::PAD_TOUCHPAD, CHIAKI_CONTROLLER_BUTTON_TOUCHPAD) && SameBit(chiaki_bridge::PAD_PS, CHIAKI_CONTROLLER_BUTTON_PS),
++	"the page's controller buttons and chiaki's must be the same bits");
++
+ #ifdef Q_OS_MACOS
+ // bridgehost_mac.mm: no App Nap and no system sleep while a browser is playing
+ void *BridgeMacActivityBegin(const char *reason);
+@@ -101,6 +119,9 @@ class BridgeWindow : public QWidget
+ 					case chiaki_bridge::InputKind::ReleaseAll:
+ 						what = tr("everything let go");
+ 						break;
++					case chiaki_bridge::InputKind::Pad:
++						what = tr("the on-screen controller");
++						break;
+ 					default:
+ 						return;
+ 				}
+@@ -436,8 +457,34 @@ void BridgeHost::OnInput(const chiaki_bridge::InputEvent &event)
+ 		input_wait_count++;
+ 		if(waited > input_wait_max_ms)
+ 			input_wait_max_ms = waited;
+-		// shown in the window even without a stream: it tells that the browser's keys arrive
+-		if(event.kind != chiaki_bridge::InputKind::MouseMove)
++		if(event.kind == chiaki_bridge::InputKind::Pad || event.kind == chiaki_bridge::InputKind::ReleaseAll)
++		{
++			// The browser's controller goes to the session itself, next to its keyboard and
++			// mouse. The session lives on this thread, and Detach, also on this thread, comes
++			// before it goes.
++			StreamSession *s;
++			{
++				std::lock_guard<std::mutex> lock(session_mutex);
++				s = session;
++			}
++			if(s && event.kind == chiaki_bridge::InputKind::Pad)
++				s->BridgeSetPad(event.pad_buttons, event.pad_lx, event.pad_ly, event.pad_rx, event.pad_ry, event.pad_l2, event.pad_r2);
++			else if(s)
++				s->BridgeSetPad(0, 0, 0, 0, 0, 0, 0);
++		}
++		// shown in the window even without a stream: it tells that the browser's keys arrive.
++		// A controller's state comes many times a second: the window hears of it when its
++		// buttons change.
++		if(event.kind == chiaki_bridge::InputKind::Pad)
++		{
++			if(!pad_shown || event.pad_buttons != pad_buttons_shown)
++			{
++				pad_shown = true;
++				pad_buttons_shown = event.pad_buttons;
++				emit InputArrived(static_cast<int>(event.kind), QStringLiteral("controller"), event.pad_buttons != 0, 0);
++			}
++		}
++		else if(event.kind != chiaki_bridge::InputKind::MouseMove)
+ 			emit InputArrived(static_cast<int>(event.kind), QString::fromStdString(event.name), event.down, event.notches);
+ 		if(k)
+ 		{
+@@ -456,6 +503,8 @@ void BridgeHost::OnInput(const chiaki_bridge::InputEvent &event)
+ 				case chiaki_bridge::InputKind::ReleaseAll:
+ 					k->RemoteReleaseAll();
+ 					break;
++				case chiaki_bridge::InputKind::Pad:
++					break; // went to the session above
+ 			}
+ 		}
+ 	}, Qt::QueuedConnection);
+@@ -502,6 +551,18 @@ void BridgeHost::OnViewer(bool playing, const std::string &who)
+ 			else
+ 				k->RemoteEnd();
+ 		}
++		if(!playing)
++		{
++			// the browser left: its controller is let go too
++			StreamSession *s;
++			{
++				std::lock_guard<std::mutex> lock(session_mutex);
++				s = session;
++			}
++			if(s)
++				s->BridgeSetPad(0, 0, 0, 0, 0, 0, 0);
++			pad_shown = false;
++		}
+ #ifdef Q_OS_MACOS
+ 		if(playing && !mac_activity)
+ 			mac_activity = BridgeMacActivityBegin("chiaki-ng: a browser is playing");
+diff --git a/gui/src/streamsession.cpp b/gui/src/streamsession.cpp
+index 22f7a78..5acbd9e 100755
+--- a/gui/src/streamsession.cpp
++++ b/gui/src/streamsession.cpp
+@@ -531,6 +531,9 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
+ 
+ 	chiaki_controller_state_set_idle(&keyboard_state);
+ 	chiaki_controller_state_set_idle(&touch_state);
++#if CHIAKI_GUI_ENABLE_BRIDGE
++	chiaki_controller_state_set_idle(&bridge_pad_state);
++#endif
+ 	touch_tracker=QMap<int, uint8_t>();
+ 	mouse_touch_id=-1;
+ 	// Built-in keyboard and mouse play: its state is sent together with any real controller.
+@@ -1376,6 +1379,7 @@ void StreamSession::DpadSendFeedbackState()
+ 		ChiakiControllerState remote_state = kbm_remote->GetState();
+ 		chiaki_controller_state_or(&state, &state, &remote_state);
+ 	}
++	chiaki_controller_state_or(&state, &state, &bridge_pad_state);
+ #endif
+ 	chiaki_controller_state_or(&state, &state, &touch_state);
+ 
+@@ -1444,6 +1448,7 @@ void StreamSession::SendFeedbackState()
+ 		ChiakiControllerState remote_state = kbm_remote->GetState();
+ 		chiaki_controller_state_or(&state, &state, &remote_state);
+ 	}
++	chiaki_controller_state_or(&state, &state, &bridge_pad_state);
+ #endif
+ 	chiaki_controller_state_or(&state, &state, &touch_state);
+ 
+@@ -2967,6 +2972,18 @@ void StreamSession::BridgeRequestKeyframe()
+ 	chiaki_mutex_unlock(&stream_connection->feedback_sender_mutex);
+ }
+ 
++void StreamSession::BridgeSetPad(quint32 buttons, int left_x, int left_y, int right_x, int right_y, int l2, int r2)
++{
++	bridge_pad_state.buttons = buttons & 0xffffu; // the sixteen buttons; the triggers are the two values below
++	bridge_pad_state.left_x = static_cast<int16_t>(qBound(-32768, left_x, 32767));
++	bridge_pad_state.left_y = static_cast<int16_t>(qBound(-32768, left_y, 32767));
++	bridge_pad_state.right_x = static_cast<int16_t>(qBound(-32768, right_x, 32767));
++	bridge_pad_state.right_y = static_cast<int16_t>(qBound(-32768, right_y, 32767));
++	bridge_pad_state.l2_state = static_cast<uint8_t>(qBound(0, l2, 255));
++	bridge_pad_state.r2_state = static_cast<uint8_t>(qBound(0, r2, 255));
++	SendFeedbackState();
++}
++
+ BridgeLinkSample StreamSession::BridgeTakeLinkSample()
+ {
+ 	BridgeLinkSample s;
