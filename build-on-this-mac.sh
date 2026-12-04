@@ -1,10 +1,13 @@
 #!/bin/bash
-# Builds chiaki-ng with browser play on this Mac and puts it in Applications, with the two
-# helpers (Start chiaki-ng with browser play, Make a free link) on the Desktop.
+# The phone play version. Builds chiaki-ng with browser play on this Mac, with the controller
+# on the screen for phones and tablets added (BROWSER_PLAY.md, "Playing on a phone or tablet"),
+# and puts it in Applications, with the two helpers (Start chiaki-ng with browser play, Make a
+# free link) on the Desktop. It takes the place of a chiaki-ng installed by the Mac version's
+# line; that line (from the bridge branch) puts the version without phone play back.
 #
 # In Terminal, paste this line and press Return:
 #
-#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Tanish047/chiaki-ng/bridge/build-on-this-mac.sh)"
+#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Tanish047/chiaki-ng/phone/build-on-this-mac.sh)"
 #
 # It takes about 15 to 45 minutes and about 10 GB of disk. It may ask for this Mac's password
 # (for Apple's command line tools and Homebrew). What it builds stays in ~/chiaki-ng-build;
@@ -13,9 +16,10 @@
 set -euo pipefail
 
 REPO="${CHIAKI_BUILD_REPO:-https://github.com/Tanish047/chiaki-ng.git}"
-BRANCH="${CHIAKI_BUILD_BRANCH:-bridge}"
+BRANCH="${CHIAKI_BUILD_BRANCH:-phone}"
 PATCH_SHA="2800d795eaf41be75bef2021445aaa070ee8625483609380960386126bb4e471"
 RECORDER_SHA="65b7055cc1c055da506655374246f6e88801deedba5606f8cedf6d8c5da0cfdb"
+PHONE_SHA="fb3afc14fbd6b4a4878b9626272253c7e29c56b5afea207bbc3807951059b3f4"
 WORK="$HOME/chiaki-ng-build"
 LOG="$WORK/build.log"
 CI_MODE="${CHIAKI_BUILD_CI:-0}" # 1: a test run on a build machine, nobody at the keyboard
@@ -127,6 +131,16 @@ else
 	git apply chiaki-ng-browser-play-recorder.patch
 	echo "The session recorder is added."
 fi
+# Phone play, a third patch on top: a touch screen gets the PlayStation controller drawn over
+# the picture, and a real controller in the browser is passed on (BROWSER_PLAY.md).
+if [ -f bridge/test/touch_test.js ]; then
+	echo "Phone play is already part of this version."
+else
+	[ -f chiaki-ng-browser-play-phone.patch ] || fail "this branch has no phone play patch. The phone play version is on the phone branch."
+	echo "$PHONE_SHA  chiaki-ng-browser-play-phone.patch" | shasum -a 256 -c - || fail "the phone play patch is not the expected one."
+	git apply chiaki-ng-browser-play-phone.patch
+	echo "Phone play is added."
+fi
 
 SDL="$WORK/sdl"
 if [ ! -f "$SDL/lib/libSDL2-2.0.0.dylib" ] || [ ! -f "$SDL/lib/libSDL3.dylib" ]; then
@@ -221,4 +235,5 @@ trap - ERR
 say "Done at $(date '+%H:%M'). chiaki-ng with browser play ($VERSION) is in $(dirname "$DEST")."
 echo "On the Desktop: \"Start chiaki-ng with browser play\" and \"Make a free link for another network\"."
 echo "Every browser session is recorded, to find where delay comes from: \"Show recordings\" in the browser play window opens the folder."
+echo "This is the phone play version: on a phone or tablet, open the same link and the controller appears on the screen."
 echo "Next: the \"Host the game\" guide, from step 2 (Switch on Remote Play)."
