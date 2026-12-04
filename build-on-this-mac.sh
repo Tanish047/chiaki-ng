@@ -15,7 +15,7 @@ set -euo pipefail
 REPO="${CHIAKI_BUILD_REPO:-https://github.com/Tanish047/chiaki-ng.git}"
 BRANCH="${CHIAKI_BUILD_BRANCH:-bridge}"
 PATCH_SHA="2800d795eaf41be75bef2021445aaa070ee8625483609380960386126bb4e471"
-RECORDER_SHA="021b99332cbe3b599f5be92fc4d58fd9521a3e3ccb082f12f0d3e76a9da10726"
+RECORDER_SHA="65b7055cc1c055da506655374246f6e88801deedba5606f8cedf6d8c5da0cfdb"
 WORK="$HOME/chiaki-ng-build"
 LOG="$WORK/build.log"
 CI_MODE="${CHIAKI_BUILD_CI:-0}" # 1: a test run on a build machine, nobody at the keyboard
