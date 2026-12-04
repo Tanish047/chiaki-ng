@@ -46,7 +46,7 @@ jobs:
       # (BROWSER_PLAY.md, "Finding where delay comes from"). The tests below include it.
       - name: Apply the session recorder (chiaki-ng-browser-play-recorder.patch)
         run: |
-          echo "021b99332cbe3b599f5be92fc4d58fd9521a3e3ccb082f12f0d3e76a9da10726  chiaki-ng-browser-play-recorder.patch" | shasum -a 256 -c -
+          echo "65b7055cc1c055da506655374246f6e88801deedba5606f8cedf6d8c5da0cfdb  chiaki-ng-browser-play-recorder.patch" | shasum -a 256 -c -
           git apply chiaki-ng-browser-play-recorder.patch
           test -f gui/src/bridgerecorder.cpp
 
