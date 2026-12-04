@@ -38,7 +38,7 @@ jobs:
       # after checking it arrived exactly as made (it was pasted in through GitHub's website).
       - name: Apply browser play (chiaki-ng-browser-play.patch)
         run: |
-          echo "2800d795eaf41be75bef2021445aaa070ee8625483609380960386126bb4e471  chiaki-ng-browser-play.patch" | shasum -a 256 -c -
+          echo "ed3db56cd89d1770799a597bb6b98d08341c6d19c8b032015b1dbf0b26f01d80  chiaki-ng-browser-play.patch" | shasum -a 256 -c -
           git apply --exclude=.github/workflows/build-browser-play-macos.yml chiaki-ng-browser-play.patch
           git status --short | head -40
 

@@ -388,10 +388,10 @@ index 70d81a7..5252f35 100755
  
 diff --git a/bridge/CMakeLists.txt b/bridge/CMakeLists.txt
 new file mode 100644
-index 0000000..1443c83
+index 0000000..9162bc1
 --- /dev/null
 +++ b/bridge/CMakeLists.txt
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,160 @@
 +# Browser bridge: WebRTC and the player page (see include/chiaki-bridge/bridge.h).
 +#
 +# Built inside chiaki-ng (CHIAKI_ENABLE_BRIDGE) or on its own for the tests:
@@ -511,6 +511,8 @@ index 0000000..1443c83
 +endif()
 +ExternalProject_Add(chiaki-bridge-libdatachannel
 +	${ldc_source}
++	# libdatachannel 0.25.0 does not compile with the C++ library of macOS 26 (utils.cpp, random_seed)
++	PATCH_COMMAND sed -i.bak "s/return {seed.begin(), seed.end()}/return std::seed_seq(seed.begin(), seed.end())/" src/impl/utils.cpp
 +	PREFIX ${CMAKE_CURRENT_BINARY_DIR}/libdatachannel-build
 +	LIST_SEPARATOR |
 +	CMAKE_ARGS ${ldc_cache_args}
