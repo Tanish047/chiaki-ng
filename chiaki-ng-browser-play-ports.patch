@@ -1,0 +1,42 @@
+diff --git a/gui/src/bridgehost.cpp b/gui/src/bridgehost.cpp
+index 8fbf1ab..29083f8 100644
+--- a/gui/src/bridgehost.cpp
++++ b/gui/src/bridgehost.cpp
+@@ -259,6 +259,7 @@ const char *const OPT_ICE = "bridge-ice";
+ const char *const OPT_ICE_USER = "bridge-ice-user";
+ const char *const OPT_ICE_PASS = "bridge-ice-pass";
+ const char *const OPT_PACING = "bridge-pacing-mbps";
++const char *const OPT_ICE_PORTS = "bridge-ice-ports";
+ }
+ 
+ void BridgeHost::AddOptions(QCommandLineParser *parser)
+@@ -272,6 +273,8 @@ void BridgeHost::AddOptions(QCommandLineParser *parser)
+ 		"Browser play: a STUN or TURN server, e.g. turn:turn.example.com:3478?transport=udp. Can be given more than once.", "url"));
+ 	parser->addOption(QCommandLineOption(OPT_ICE_USER, "Browser play: the TURN user name.", "name"));
+ 	parser->addOption(QCommandLineOption(OPT_ICE_PASS, "Browser play: the TURN password.", "password"));
++	parser->addOption(QCommandLineOption(OPT_ICE_PORTS,
++		"Browser play: the UDP ports WebRTC uses, e.g. 50000-50100, so they can be forwarded on the router (default: any).", "first-last"));
+ 	parser->addOption(QCommandLineOption(OPT_PACING,
+ 		"Browser play: send video at no more than this many Mbit/s (default 0: no limit, lowest delay).", "mbps"));
+ }
+@@ -329,6 +332,20 @@ bool BridgeHost::StartFromOptions(const QCommandLineParser &parser)
+ 				config.ice_servers.push_back(server);
+ 		}
+ 	}
++	if(parser.isSet(OPT_ICE_PORTS))
++	{
++		const QStringList parts = parser.value(OPT_ICE_PORTS).split(QLatin1Char('-'));
++		bool ok_first = false, ok_last = false;
++		const int first = parts.value(0).trimmed().toInt(&ok_first);
++		const int last = parts.size() == 2 ? parts.value(1).trimmed().toInt(&ok_last) : first;
++		if(parts.size() == 1)
++			ok_last = ok_first;
++		if(parts.size() > 2 || !ok_first || !ok_last || first < 1024 || last > 65535 || last < first)
++			return fail(QObject::tr("--bridge-ice-ports must be a range such as 50000-50100 (ports 1024 to 65535)."));
++		config.ice_port_begin = static_cast<uint16_t>(first);
++		config.ice_port_end = static_cast<uint16_t>(last);
++		qCInfo(chiakiBridge).noquote() << QStringLiteral("Browser play: WebRTC uses UDP ports %1 to %2").arg(first).arg(last);
++	}
+ 	if(parser.isSet(OPT_PACING))
+ 	{
+ 		bool ok = false;

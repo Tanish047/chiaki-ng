@@ -127,6 +127,14 @@ else
 	git apply chiaki-ng-browser-play-recorder.patch
 	echo "The session recorder is added."
 fi
+# Fixed UDP ports for browser play (--bridge-ice-ports 50000-50100), so they can be forwarded
+# on the home router and players on strict networks connect directly, without a relay.
+if grep -q "bridge-ice-ports" gui/src/bridgehost.cpp; then
+	echo "The fixed-port option is already part of this version."
+elif [ -f chiaki-ng-browser-play-ports.patch ]; then
+	git apply chiaki-ng-browser-play-ports.patch
+	echo "The fixed-port option is added."
+fi
 
 SDL="$WORK/sdl"
 if [ ! -f "$SDL/lib/libSDL2-2.0.0.dylib" ] || [ ! -f "$SDL/lib/libSDL3.dylib" ]; then
