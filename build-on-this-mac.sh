@@ -14,7 +14,7 @@ set -euo pipefail
 
 REPO="${CHIAKI_BUILD_REPO:-https://github.com/Tanish047/chiaki-ng.git}"
 BRANCH="${CHIAKI_BUILD_BRANCH:-bridge}"
-PATCH_SHA="2800d795eaf41be75bef2021445aaa070ee8625483609380960386126bb4e471"
+PATCH_SHA="ed3db56cd89d1770799a597bb6b98d08341c6d19c8b032015b1dbf0b26f01d80"
 RECORDER_SHA="65b7055cc1c055da506655374246f6e88801deedba5606f8cedf6d8c5da0cfdb"
 WORK="$HOME/chiaki-ng-build"
 LOG="$WORK/build.log"
@@ -126,6 +126,14 @@ else
 	echo "$RECORDER_SHA  chiaki-ng-browser-play-recorder.patch" | shasum -a 256 -c - || fail "the session recorder patch is not the expected one."
 	git apply chiaki-ng-browser-play-recorder.patch
 	echo "The session recorder is added."
+fi
+# Fixed UDP ports for browser play (--bridge-ice-ports 50000-50100), so they can be forwarded
+# on the home router and players on strict networks connect directly, without a relay.
+if grep -q "bridge-ice-ports" gui/src/bridgehost.cpp; then
+	echo "The fixed-port option is already part of this version."
+elif [ -f chiaki-ng-browser-play-ports.patch ]; then
+	git apply chiaki-ng-browser-play-ports.patch
+	echo "The fixed-port option is added."
 fi
 
 SDL="$WORK/sdl"

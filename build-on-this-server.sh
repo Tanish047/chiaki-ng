@@ -20,7 +20,7 @@ set -euo pipefail
 
 REPO="${CHIAKI_BUILD_REPO:-https://github.com/Tanish047/chiaki-ng.git}"
 BRANCH="${CHIAKI_BUILD_BRANCH:-bridge}"
-PATCH_SHA="2800d795eaf41be75bef2021445aaa070ee8625483609380960386126bb4e471"
+PATCH_SHA="ed3db56cd89d1770799a597bb6b98d08341c6d19c8b032015b1dbf0b26f01d80"
 SERVER_PATCH_SHA="3b9b5dabbb570b8c88412ef1d5630ce5ecc56f07e3af503ada6a89fab693b9aa"
 WORK="$HOME/ps5-bridge-build"
 LOG="$WORK/build.log"
